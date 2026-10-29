@@ -67,6 +67,8 @@ def check(name, text, resource='enforced-requested-allocation-target', legal=Tru
         a = run(common + ['-filetype=obj', '-o', off], codegen_invalid)
         b = run(common + ['-amdgpu-direct-lds-cfg-v2-atomic', '-filetype=obj', '-o', on], codegen_invalid)
         assert a.returncode == b.returncode, (name, a.stderr, b.stderr)
+        if codegen_invalid:
+            assert a.returncode != 0, name + ': invalid normal codegen unexpectedly succeeded'
         if a.returncode == 0:
             assert off.read_bytes() == on.read_bytes(), name + ': changed object'
         else:
