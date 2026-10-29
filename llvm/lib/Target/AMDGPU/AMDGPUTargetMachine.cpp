@@ -731,6 +731,7 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeAMDGPUTarget() {
   initializeAMDGPUCodeGenPreparePass(*PR);
   initializeAMDGPULateCodeGenPrepareLegacyPass(*PR);
   initializeAMDGPUAutoDirectLDSLegacyPass(*PR);
+  initializeAMDGPUCFGV2PublicationLegacyPass(*PR);
   initializeAMDGPURemoveIncompatibleFunctionsLegacyPass(*PR);
   initializeAMDGPULowerModuleLDSLegacyPass(*PR);
   initializeAMDGPULowerBufferFatPointersPass(*PR);
@@ -1691,6 +1692,11 @@ void AMDGPUPassConfig::addCodeGenPrepare() {
       TM->getOptLevel() > CodeGenOptLevel::None)
     addPass(createAMDGPUPreloadKernelArgumentsLegacyPass(TM));
 
+  // The experimental proof uses the original readonly/noalias argument
+  // contract. Kernel-argument lowering intentionally remains unchanged.
+  if (TM->getTargetTriple().isAMDGCN() && isAMDGPUCFGV2PublicationEnabled())
+    addPass(createAMDGPUCFGV2PublicationLegacyPass());
+
   if (TM->getTargetTriple().isAMDGCN() && EnableLowerKernelArguments)
     addPass(createAMDGPULowerKernelArgumentsPass());
 
@@ -2473,6 +2479,9 @@ void AMDGPUCodeGenPassBuilder::addCodeGenPrepare(PassManagerWrapper &PMW) {
     flushFPMsToMPM(PMW);
     addModulePass(AMDGPUPreloadKernelArgumentsPass(TM), PMW);
   }
+
+  if (isAMDGPUCFGV2PublicationEnabled())
+    addFunctionPass(AMDGPUCFGV2PublicationPass(), PMW);
 
   if (EnableLowerKernelArguments)
     addFunctionPass(AMDGPULowerKernelArgumentsPass(TM), PMW);

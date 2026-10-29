@@ -126,6 +126,16 @@ FunctionPass *createSIPostRABundlerPass();
 FunctionPass *createAMDGPUImageIntrinsicOptimizerPass(const TargetMachine *);
 ModulePass *createAMDGPURemoveIncompatibleFunctionsPass(const TargetMachine *);
 FunctionPass *createAMDGPUCodeGenPreparePass();
+bool isAMDGPUCFGV2PublicationEnabled();
+void initializeAMDGPUCFGV2PublicationLegacyPass(PassRegistry &);
+FunctionPass *createAMDGPUCFGV2PublicationLegacyPass();
+
+class AMDGPUCFGV2PublicationPass
+    : public OptionalPassInfoMixin<AMDGPUCFGV2PublicationPass> {
+public:
+  PreservedAnalyses run(Function &, FunctionAnalysisManager &);
+};
+
 void initializeAMDGPUAutoDirectLDSLegacyPass(PassRegistry &);
 FunctionPass *createAMDGPUAutoDirectLDSLegacyPass(const AMDGPUTargetMachine &);
 

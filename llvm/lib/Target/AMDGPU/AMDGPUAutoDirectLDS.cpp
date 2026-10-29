@@ -16,6 +16,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/ScalarEvolution.h"
@@ -41,6 +42,7 @@
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
+#include <array>
 
 using namespace llvm;
 using namespace llvm::AMDGPU;
@@ -73,6 +75,19 @@ public:
 
 private:
   const AMDGPUTargetMachine &TM;
+};
+
+class AMDGPUCFGV2PublicationLegacy : public FunctionPass {
+public:
+  static char ID;
+  AMDGPUCFGV2PublicationLegacy() : FunctionPass(ID) {}
+  bool runOnFunction(Function &F) override;
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    AU.addRequired<ScalarEvolutionWrapperPass>();
+    AU.addRequired<UniformityInfoWrapperPass>();
+    AU.addRequired<AAResultsWrapperPass>();
+    AU.setPreservesAll();
+  }
 };
 
 struct Candidate {
@@ -1072,6 +1087,299 @@ static bool validateCFGV2AtomicPrerequisites(Function &F, ScalarEvolution &SE,
   return false;
 }
 
+// A plan owns only references to existing IR. The builder validates the whole
+// region before returning it. Its const caller reports it and never applies it.
+struct CFGV2PublicationProducer {
+  LoadInst *Load;
+  CFGV2AddressProof Address;
+  std::array<ExtractElementInst *, 4> Extracts;
+  std::array<StoreInst *, 4> Stores;
+  std::array<LoadInst *, 4> Consumers;
+  int64_t GroupBase;
+  unsigned Stage;
+};
+
+struct CFGV2PublicationStage {
+  Instruction *InsertBefore;
+  Instruction *PublishRelease;
+  Instruction *PublishBarrier;
+  Instruction *PublishAcquire;
+  Instruction *ConsumeRelease;
+  Instruction *ConsumeBarrier;
+  Instruction *ConsumeAcquire;
+  unsigned FirstLoad, LastLoad, FirstStore, LastStore;
+  unsigned FirstRead, LastRead;
+};
+
+struct CFGV2PublicationPlan {
+  GlobalVariable *Tile;
+  SmallVector<CFGV2PublicationProducer, 24> Producers;
+  SmallVector<CFGV2PublicationStage, 4> Stages;
+  DenseMap<const Instruction *, unsigned> Ordinal;
+};
+
+static std::optional<CFGV2PublicationPlan>
+buildCFGV2PublicationPlan(Function &F, ArrayRef<LoadInst *> Loads,
+                          ScalarEvolution &SE, UniformityInfo &UI,
+                          DominatorTree &DT, AAResults &AA, StringRef &Reason,
+                          unsigned &FailedProducer) {
+  auto Reject = [&](StringRef R) -> std::optional<CFGV2PublicationPlan> {
+    Reason = R;
+    return std::nullopt;
+  };
+  if (F.size() != 1 || Loads.size() != 24)
+    return Reject("unsupported-publication-region");
+  const DataLayout &DL = F.getDataLayout();
+  const auto Layout = DirectLDSLayout::create("gfx90a", 64, 16);
+  CFGV2PublicationPlan Plan;
+  SmallVector<StoreInst *, 96> Stores;
+  SmallVector<LoadInst *, 96> Reads;
+  SmallVector<Instruction *, 8> Barriers;
+  GlobalVariable *Tile = nullptr;
+  unsigned Ordinal = 0;
+  for (Instruction &I : instructions(F)) {
+    Plan.Ordinal[&I] = Ordinal++;
+    Value *Ptr = nullptr;
+    if (auto *S = dyn_cast<StoreInst>(&I)) {
+      if (S->getPointerAddressSpace() == 3) {
+        Stores.push_back(S);
+        Ptr = S->getPointerOperand();
+      }
+    } else if (auto *L = dyn_cast<LoadInst>(&I)) {
+      if (L->getPointerAddressSpace() == 3) {
+        Reads.push_back(L);
+        Ptr = L->getPointerOperand();
+      }
+    }
+    if (Ptr) {
+      auto *GV = dyn_cast<GlobalVariable>(getUnderlyingObject(Ptr));
+      if (!GV || (Tile && Tile != GV))
+        return Reject("unknown-destination-alias");
+      Tile = GV;
+    }
+    if (auto *II = dyn_cast<IntrinsicInst>(&I))
+      if (II->getIntrinsicID() == Intrinsic::amdgcn_s_barrier)
+        Barriers.push_back(II);
+  }
+  if (!Tile || Stores.size() != 96 || Reads.size() != 96 ||
+      Barriers.size() != 8)
+    return Reject("incomplete-publication-events");
+  Plan.Tile = Tile;
+  const SyncScope::ID Scope =
+      F.getContext().getOrInsertSyncScopeID("workgroup");
+  for (unsigned S = 0; S != 4; ++S) {
+    auto *PB = Barriers[2 * S];
+    auto *CB = Barriers[2 * S + 1];
+    auto *PR = dyn_cast_or_null<FenceInst>(PB->getPrevNode());
+    auto *PA = dyn_cast_or_null<FenceInst>(PB->getNextNode());
+    auto *CR = dyn_cast_or_null<FenceInst>(CB->getPrevNode());
+    auto *CA = dyn_cast_or_null<FenceInst>(CB->getNextNode());
+    auto Release = [&](FenceInst *I) {
+      return I && I->getSyncScopeID() == Scope &&
+             I->getOrdering() == AtomicOrdering::Release;
+    };
+    auto Acquire = [&](FenceInst *I) {
+      return I && I->getSyncScopeID() == Scope &&
+             I->getOrdering() == AtomicOrdering::Acquire;
+    };
+    if (!Release(PR) || !Acquire(PA) || !Release(CR) || !Acquire(CA))
+      return Reject("unsupported-publication-fence-order");
+    unsigned FS = Plan.Ordinal[Stores[S * 24]];
+    unsigned LS = Plan.Ordinal[Stores[S * 24 + 23]];
+    unsigned FR = Plan.Ordinal[Reads[S * 24]];
+    unsigned LR = Plan.Ordinal[Reads[S * 24 + 23]];
+    if (!(LS < Plan.Ordinal[PR] && Plan.Ordinal[PA] < FR &&
+          LR < Plan.Ordinal[CR]) ||
+        (S && Plan.Ordinal[Plan.Stages.back().ConsumeAcquire] >= FS))
+      return Reject("overlapping-destination-lifetime");
+    unsigned FL = UINT_MAX, LL = 0;
+    for (LoadInst *L : Loads.slice(S * 6, 6)) {
+      FL = std::min(FL, Plan.Ordinal[L]);
+      LL = std::max(LL, Plan.Ordinal[L]);
+    }
+    // All proposed writes start at the first old store, after the previous
+    // consume acquire. This is NOT the original early VGPR load position.
+    Plan.Stages.push_back(
+        {Stores[S * 24], PR, PB, PA, CR, CB, CA, FL, LL, FS, LS, FR, LR});
+  }
+
+  for (unsigned Index = 0; Index != Loads.size(); ++Index) {
+    FailedProducer = Index;
+    LoadInst *L = Loads[Index];
+    unsigned Stage = Index / 6;
+    const auto &Events = Plan.Stages[Stage];
+    StringRef AddressReason;
+    auto Address = proveCFGV2Address(*L, SE, UI, DT, AddressReason);
+    if (!Address)
+      return Reject(AddressReason);
+    CFGV2PublicationProducer P{L, *Address, {}, {}, {}, 0, Stage};
+    if (L->getNumUses() != 4)
+      return Reject("extra-producer-payload-use");
+    for (User *U : L->users()) {
+      auto *E = dyn_cast<ExtractElementInst>(U);
+      auto *N = E ? dyn_cast<ConstantInt>(E->getIndexOperand()) : nullptr;
+      if (!N || N->getValue().uge(4) || !E->hasOneUse())
+        return Reject("extra-producer-payload-use");
+      unsigned Word = N->getZExtValue();
+      auto *Store = dyn_cast<StoreInst>(*E->user_begin());
+      if (P.Extracts[Word] || !Store || Store->getValueOperand() != E ||
+          Store->getPointerAddressSpace() != 3 ||
+          Plan.Ordinal[Store] < Events.FirstStore ||
+          Plan.Ordinal[Store] > Events.LastStore)
+        return Reject("unlinked-producer-publication");
+      int64_t Base, Min, Max;
+      unsigned Payload;
+      if (!deriveCFGV2Address(Store->getPointerOperand(), Tile, DL, *Layout, 4,
+                              Base, Payload, Min, Max, Word) ||
+          (llvm::any_of(P.Stores, [](auto *S) { return S != nullptr; }) &&
+           Base != P.GroupBase))
+        return Reject("unproved-producer-destination");
+      P.GroupBase = Base;
+      P.Extracts[Word] = E;
+      P.Stores[Word] = Store;
+    }
+    for (LoadInst *Read : ArrayRef(Reads).slice(Stage * 24, 24)) {
+      for (unsigned Word = 0; Word != 4; ++Word) {
+        int64_t Base, Min, Max;
+        unsigned Payload;
+        if (!deriveCFGV2Address(Read->getPointerOperand(), Tile, DL, *Layout, 4,
+                                Base, Payload, Min, Max, Word) ||
+            Base != P.GroupBase)
+          continue;
+        if (P.Consumers[Word])
+          return Reject("duplicate-logical-consumer");
+        P.Consumers[Word] = Read;
+      }
+    }
+    if (llvm::any_of(P.Consumers, [](auto *R) { return R == nullptr; }))
+      return Reject("missing-logical-consumer");
+    if (!DT.dominates(L, Events.InsertBefore) ||
+        !DT.dominates(L->getPointerOperand(), Events.InsertBefore))
+      return Reject("unavailable-publication-address");
+    // Ordinary loads have no ordering of their own. Check every crossed
+    // instruction, including fence synchronization effects, with actual AA.
+    // The original readonly+noalias argument permits AA to prove invariance.
+    // No local-write scan can replace that fact for external synchronization.
+    MemoryLocation Location = MemoryLocation::get(L);
+    for (Instruction *I = L->getNextNode(); I != Events.InsertBefore;
+         I = I->getNextNode()) {
+      if (!I)
+        return Reject("unreachable-publication-point");
+      if (auto *Other = dyn_cast<LoadInst>(I))
+        if (!Other->isSimple())
+          return Reject("forbidden-memory-order-boundary");
+      if (auto *Other = dyn_cast<StoreInst>(I))
+        if (!Other->isSimple())
+          return Reject("forbidden-memory-order-boundary");
+      if (auto *Fence = dyn_cast<FenceInst>(I))
+        if (Fence->getSyncScopeID() != Scope ||
+            (Fence->getOrdering() != AtomicOrdering::Acquire &&
+             Fence->getOrdering() != AtomicOrdering::Release))
+          return Reject("forbidden-memory-order-boundary");
+      if (auto *Call = dyn_cast<CallBase>(I)) {
+        auto *II = dyn_cast<IntrinsicInst>(Call);
+        if (!II || (Call->mayHaveSideEffects() &&
+                    II->getIntrinsicID() != Intrinsic::amdgcn_s_barrier))
+          return Reject("unknown-motion-side-effect");
+      }
+      if (isModSet(AA.getModRefInfo(I, Location)))
+        return Reject(isa<FenceInst>(I) ? "unproved-fence-source-invariance"
+                                        : "possibly-aliasing-source-write");
+    }
+    // An alias-scope label or an ABI offset cannot identify this argument.
+    auto *Arg = dyn_cast<Argument>(getUnderlyingObject(L->getPointerOperand()));
+    if (!Arg || !Arg->hasNoAliasAttr() || !Arg->onlyReadsMemory())
+      return Reject("unavailable-readonly-noalias-provenance");
+    Plan.Producers.push_back(P);
+  }
+  FailedProducer = UINT_MAX;
+  return Plan;
+}
+
+static void reportCFGV2Publication(Function &F, ScalarEvolution &SE,
+                                   UniformityInfo &UI, DominatorTree &DT,
+                                   PostDominatorTree &PDT, AAResults &AA) {
+  SmallVector<LoadInst *, 24> Producers;
+  const bool Matched = analyzeCFGV2(F, SE, UI, DT, PDT, false, &Producers);
+  StringRef Reason = "matcher-rejected";
+  unsigned FailedProducer = UINT_MAX;
+  const auto Plan = Matched
+                        ? buildCFGV2PublicationPlan(F, Producers, SE, UI, DT,
+                                                    AA, Reason, FailedProducer)
+                        : std::nullopt;
+  errs() << "AMDGPU-DIRECT-LDS-CFG-V2-PUBLICATION {\"function\":\""
+         << F.getName()
+         << "\",\"proof_stage\":\"before-kernel-argument-lowering\","
+         << "\"status\":\"" << (Plan ? "legal" : "rejected")
+         << "\",\"reason\":\"" << (Plan ? "" : Reason)
+         << "\",\"matcher_matched\":" << (Matched ? "true" : "false")
+         << ",\"failed_producer\":";
+  if (FailedProducer == UINT_MAX)
+    errs() << "null";
+  else
+    errs() << FailedProducer;
+  errs()
+      << ",\"schedule\":\"sink-to-publication-single-tile\","
+         "\"planned_count\":"
+      << (Plan ? Plan->Producers.size() : 0)
+      << ",\"original_queue_depth\":" << (Matched ? "2" : "null")
+      << ",\"new_live_tiles\":" << (Plan ? "1" : "null") << ','
+      << "\"resource_acceptance\":\"pending\",\"cost_acceptance\":\"pending\","
+         "\"transform_ready\":false,\"ir_changed\":false,"
+         "\"prefetch_overlap_preserved\":false,"
+         "\"vmem_completion\":\"required-before-publish-release\",\"stages\":[";
+  if (Plan) {
+    for (unsigned S = 0; S != Plan->Stages.size(); ++S) {
+      if (S)
+        errs() << ',';
+      const auto &E = Plan->Stages[S];
+      auto O = [&](const Instruction *I) { return Plan->Ordinal.lookup(I); };
+      errs() << "{\"stage\":" << S << ",\"old_queue_interval\":[" << E.FirstLoad
+             << ',' << E.LastStore << "],\"old_loads\":[" << E.FirstLoad << ','
+             << E.LastLoad << "],\"old_stores\":[" << E.FirstStore << ','
+             << E.LastStore << "],\"reads\":[" << E.FirstRead << ','
+             << E.LastRead << "],\"insert_before\":" << O(E.InsertBefore)
+             << ",\"publish_events\":[" << O(E.PublishRelease) << ','
+             << O(E.PublishBarrier) << ',' << O(E.PublishAcquire)
+             << "],\"release_events\":[" << O(E.ConsumeRelease) << ','
+             << O(E.ConsumeBarrier) << ',' << O(E.ConsumeAcquire)
+             << "],\"new_lds_lifetime\":[" << O(E.InsertBefore) << ','
+             << O(E.ConsumeAcquire)
+             << "],\"vmem_complete_before\":" << O(E.PublishRelease) << '}';
+    }
+  }
+  errs() << "],\"producers\":[";
+  if (Plan) {
+    for (unsigned I = 0; I != Plan->Producers.size(); ++I) {
+      if (I)
+        errs() << ',';
+      const auto &P = Plan->Producers[I];
+      errs() << "{\"index\":" << I << ",\"stage\":" << P.Stage
+             << ",\"old_load\":" << Plan->Ordinal.lookup(P.Load)
+             << ",\"group_base\":" << P.GroupBase << ",\"wave_bases\":[";
+      for (unsigned W = 0; W != 4; ++W) {
+        if (W)
+          errs() << ',';
+        errs() << P.GroupBase + W * DirectLDSLayout::create("gfx90a", 64, 16)
+                                        ->getFootprintBytes();
+      }
+      errs() << "],\"payload_links\":[";
+      for (unsigned W = 0; W != 4; ++W) {
+        if (W)
+          errs() << ',';
+        errs() << '[' << Plan->Ordinal.lookup(P.Extracts[W]) << ','
+               << Plan->Ordinal.lookup(P.Stores[W]) << ','
+               << Plan->Ordinal.lookup(P.Consumers[W]) << ']';
+      }
+      errs() << "],\"address_proved\":true,\"residual_min\":" << P.Address.Min
+             << ",\"residual_max\":" << P.Address.Max
+             << ",\"complete_max\":" << P.Address.Max + 15
+             << ",\"motion_proved\":true,\"lifetime_proved\":true}";
+    }
+  }
+  errs() << "]}\n";
+}
+
 static bool isAllowedCall(const CallBase &CB) {
   auto *II = dyn_cast<IntrinsicInst>(&CB);
   if (!II)
@@ -1499,6 +1807,44 @@ static bool runAutoDirectLDS(Function &F, LoopInfo &LI, ScalarEvolution &SE,
 }
 
 } // end anonymous namespace
+
+char AMDGPUCFGV2PublicationLegacy::ID = 0;
+INITIALIZE_PASS_BEGIN(AMDGPUCFGV2PublicationLegacy, "amdgpu-cfg-v2-publication",
+                      "AMDGPU diagnostic CFG v2 publication plan", false, true)
+INITIALIZE_PASS_DEPENDENCY(ScalarEvolutionWrapperPass)
+INITIALIZE_PASS_DEPENDENCY(UniformityInfoWrapperPass)
+INITIALIZE_PASS_DEPENDENCY(AAResultsWrapperPass)
+INITIALIZE_PASS_END(AMDGPUCFGV2PublicationLegacy, "amdgpu-cfg-v2-publication",
+                    "AMDGPU diagnostic CFG v2 publication plan", false, true)
+
+bool llvm::isAMDGPUCFGV2PublicationEnabled() { return DirectLDSCFGV2Atomic; }
+
+FunctionPass *llvm::createAMDGPUCFGV2PublicationLegacyPass() {
+  return new AMDGPUCFGV2PublicationLegacy();
+}
+
+bool AMDGPUCFGV2PublicationLegacy::runOnFunction(Function &F) {
+  if (DirectLDSCFGV2Atomic) {
+    DominatorTree DT(F);
+    PostDominatorTree PDT(F);
+    reportCFGV2Publication(
+        F, getAnalysis<ScalarEvolutionWrapperPass>().getSE(),
+        getAnalysis<UniformityInfoWrapperPass>().getUniformityInfo(), DT, PDT,
+        getAnalysis<AAResultsWrapperPass>().getAAResults());
+  }
+  return false;
+}
+
+PreservedAnalyses
+AMDGPUCFGV2PublicationPass::run(Function &F, FunctionAnalysisManager &FAM) {
+  if (DirectLDSCFGV2Atomic)
+    reportCFGV2Publication(F, FAM.getResult<ScalarEvolutionAnalysis>(F),
+                           FAM.getResult<UniformityInfoAnalysis>(F),
+                           FAM.getResult<DominatorTreeAnalysis>(F),
+                           FAM.getResult<PostDominatorTreeAnalysis>(F),
+                           FAM.getResult<AAManager>(F));
+  return PreservedAnalyses::all();
+}
 
 char AMDGPUAutoDirectLDSLegacy::ID = 0;
 
