@@ -810,36 +810,190 @@ static bool analyzeCFGV2(Function &F, ScalarEvolution &SE,
   return Candidate;
 }
 
-// The atomic path must reject before it builds IR when either the 32-bit
-// source offset or the final-register occupancy contract is absent. The
-// current cfg_v2 fixture intentionally reaches this gate with wrapping i32
-// stage arithmetic and no waves-per-EU contract.
+// A diagnostic-only address split. All expressions use the target's 64-bit
+// pointer-index arithmetic. Reassociation is modulo 2^64, not a new no-wrap
+// assertion. Only the nonnegative residual and its complete access must fit
+// the instruction's unsigned 32-bit operand. Uniform displacement stays wide.
+struct CFGV2AddressProof {
+  const SCEV *Base;
+  const SCEV *Residual;
+  uint64_t Min;
+  uint64_t Max;
+};
+
+static bool isAvailableUniformSCEV(const SCEV *S, LoadInst &P,
+                                  UniformityInfo &UI, DominatorTree &DT,
+                                  bool RequireUniform = true) {
+  if (isa<SCEVConstant>(S))
+    return true;
+  if (auto *U = dyn_cast<SCEVUnknown>(S)) {
+    Value *V = U->getValue();
+    if (auto *I = dyn_cast<Instruction>(V))
+      if (!DT.dominates(I, &P))
+        return false;
+    return !RequireUniform || UI.isUniformAtDef(V);
+  }
+  if (auto *C = dyn_cast<SCEVCastExpr>(S))
+    return isAvailableUniformSCEV(C->getOperand(), P, UI, DT, RequireUniform);
+  if (isa<SCEVAddExpr, SCEVMulExpr>(S)) {
+    for (const SCEV *Op : cast<SCEVNAryExpr>(S)->operands())
+      if (!isAvailableUniformSCEV(Op, P, UI, DT, RequireUniform))
+        return false;
+    return true;
+  }
+  return false;
+}
+
+// Constants belong to the residual. Do not hide a negative or overflowing
+// residual in an invented scalar displacement. Distribute only 64-bit adds
+// and constant products. In particular, never split a mixed i32 sum through
+// a zero/sign extension: its wrap can couple the lane and the stage stride.
+static std::pair<const SCEV *, const SCEV *>
+splitCFGV2Offset(const SCEV *S, LoadInst &P, ScalarEvolution &SE,
+                UniformityInfo &UI, DominatorTree &DT) {
+  const SCEV *Zero = SE.getZero(S->getType());
+  if (isa<SCEVConstant>(S))
+    return {Zero, S};
+  if (S->getType()->isIntegerTy(64)) {
+    if (auto *Add = dyn_cast<SCEVAddExpr>(S)) {
+      SmallVector<SCEVUse, 4> Uniform, Residual;
+      for (const SCEV *Op : Add->operands()) {
+        auto Parts = splitCFGV2Offset(Op, P, SE, UI, DT);
+        Uniform.push_back(Parts.first);
+        Residual.push_back(Parts.second);
+      }
+      return {SE.getAddExpr(Uniform), SE.getAddExpr(Residual)};
+    }
+    if (auto *Mul = dyn_cast<SCEVMulExpr>(S)) {
+      if (Mul->getNumOperands() == 2 && isa<SCEVConstant>(Mul->getOperand(0))) {
+        auto Parts = splitCFGV2Offset(Mul->getOperand(1), P, SE, UI, DT);
+        return {SE.getMulExpr(Mul->getOperand(0), Parts.first),
+                SE.getMulExpr(Mul->getOperand(0), Parts.second)};
+      }
+    }
+  }
+  if (isAvailableUniformSCEV(S, P, UI, DT))
+    return {S, Zero};
+  return {Zero, S};
+}
+
+// Workitem x is below the maximum flat workgroup size, even when Clang's
+// intrinsic range is the looser architectural bound. Intersect both facts.
+static ConstantRange getCFGV2ResidualRange(const SCEV *S, Function &F,
+                                           ScalarEvolution &SE) {
+  ConstantRange Range = SE.getUnsignedRange(S);
+  if (auto *U = dyn_cast<SCEVUnknown>(S)) {
+    if (auto *II = dyn_cast<IntrinsicInst>(U->getValue()))
+      if (II->getIntrinsicID() == Intrinsic::amdgcn_workitem_id_x) {
+        auto Group = AMDGPU::getIntegerPairAttribute(
+            F, "amdgpu-flat-work-group-size", {0, 0}, true);
+        if (Group.second)
+          Range = Range.intersectWith(
+              ConstantRange(APInt(32, 0), APInt(32, Group.second)));
+      }
+    return Range;
+  }
+  if (auto *C = dyn_cast<SCEVIntegralCastExpr>(S)) {
+    ConstantRange Op = getCFGV2ResidualRange(C->getOperand(), F, SE);
+    unsigned Bits = S->getType()->getIntegerBitWidth();
+    if (isa<SCEVZeroExtendExpr>(S))
+      return Range.intersectWith(Op.zeroExtend(Bits));
+    if (isa<SCEVSignExtendExpr>(S))
+      return Range.intersectWith(Op.signExtend(Bits));
+    return Range.intersectWith(Op.truncate(Bits));
+  }
+  if (isa<SCEVAddExpr, SCEVMulExpr>(S)) {
+    auto *N = cast<SCEVNAryExpr>(S);
+    ConstantRange Result = getCFGV2ResidualRange(N->getOperand(0), F, SE);
+    for (unsigned I = 1; I != N->getNumOperands(); ++I) {
+      ConstantRange Op = getCFGV2ResidualRange(N->getOperand(I), F, SE);
+      Result = isa<SCEVAddExpr>(S) ? Result.add(Op) : Result.multiply(Op);
+    }
+    return Range.intersectWith(Result);
+  }
+  return Range;
+}
+
+static std::optional<CFGV2AddressProof>
+proveCFGV2Address(LoadInst &P, ScalarEvolution &SE, UniformityInfo &UI,
+                 DominatorTree &DT, StringRef &Reason) {
+  const DataLayout &DL = P.getDataLayout();
+  Value *Ptr = P.getPointerOperand();
+  if (P.getPointerAddressSpace() != 1 || DL.getIndexSizeInBits(1) != 64 ||
+      DL.isNonIntegralPointerType(Ptr->getType())) {
+    Reason = "unsupported-global-address-space";
+    return std::nullopt;
+  }
+  Value *Object = getUnderlyingObject(Ptr);
+  // Preserve an explicit dominating scalar stage GEP when it exists. Its
+  // displacement can exceed 32 bits. The algebraic split below also handles
+  // a canonical combined GEP with no such pointer instruction.
+  for (Value *V = Ptr; auto *GEP = dyn_cast<GetElementPtrInst>(V);
+       V = GEP->getPointerOperand()) {
+    if (UI.isUniformAtDef(GEP) && DT.dominates(GEP, &P)) {
+      Object = GEP;
+      break;
+    }
+  }
+  if (!Object || !Object->getType()->isPointerTy() ||
+      cast<PointerType>(Object->getType())->getAddressSpace() != 1 ||
+      !isAvailableUniformSCEV(SE.getSCEV(Object), P, UI, DT)) {
+    Reason = "missing-dominating-uniform-global-base";
+    return std::nullopt;
+  }
+  const SCEV *Address = SE.getSCEV(Ptr);
+  const SCEV *ObjectS = SE.getSCEV(Object);
+  const SCEV *Offset = SE.getMinusSCEV(Address, ObjectS);
+  if (isa<SCEVCouldNotCompute>(Offset) || !Offset->getType()->isIntegerTy(64)) {
+    Reason = "unknown-global-offset";
+    return std::nullopt;
+  }
+  auto Parts = splitCFGV2Offset(Offset, P, SE, UI, DT);
+  const SCEV *Base = SE.getAddExpr(ObjectS, Parts.first);
+  const SCEV *Residual = Parts.second;
+  const SCEV *Recomposed = SE.getAddExpr(Base, Residual);
+  LLVM_DEBUG(dbgs() << "cfg-v2 address: " << *Address << " base: " << *Base
+                    << " residual: " << *Residual
+                    << " recomposed: " << *Recomposed << '\n');
+  if (!isAvailableUniformSCEV(Base, P, UI, DT) ||
+      !isAvailableUniformSCEV(Residual, P, UI, DT, false) ||
+      !SE.getMinusSCEV(Address, Recomposed)->isZero()) {
+    Reason = "unproved-global-address-split";
+    return std::nullopt;
+  }
+  // SCEV ranges describe the actual integer operations, including any wrap.
+  // A negative, wrapped, or unbounded residual cannot pass this unsigned gate.
+  ConstantRange Range = getCFGV2ResidualRange(Residual, *P.getFunction(), SE);
+  if (Range.isEmptySet() || Range.isWrappedSet() ||
+      Range.getUnsignedMax().ugt(APInt(64, UINT32_MAX - 15ULL))) {
+    Reason = "unproved-i32-global-offset-range";
+    return std::nullopt;
+  }
+  // The original aligned load plus an aligned residual also proves base
+  // alignment. Do not add alignment metadata or assume an aligned argument.
+  if (P.getAlign() < Align(16) || SE.getMinTrailingZeros(Residual) < 4) {
+    Reason = "unproved-global-address-alignment";
+    return std::nullopt;
+  }
+  return CFGV2AddressProof{Base, Residual, Range.getUnsignedMin().getZExtValue(),
+                          Range.getUnsignedMax().getZExtValue()};
+}
+
+// Address success is only a prerequisite decision. No destination lifetime or
+// profitability plan exists here, and this path must never change the module.
 static bool validateCFGV2AtomicPrerequisites(Function &F, ScalarEvolution &SE,
                                              UniformityInfo &UI,
+                                             DominatorTree &DT,
                                              const GCNSubtarget &ST,
                                              ArrayRef<LoadInst *> Producers) {
   const DataLayout &DL = F.getDataLayout();
   StringRef Reason;
+  SmallVector<std::optional<CFGV2AddressProof>, 24> AddressProofs;
   for (LoadInst *P : Producers) {
-    Value *Base = getUnderlyingObject(P->getPointerOperand());
-    if (!Base || !Base->getType()->isPointerTy() ||
-        cast<PointerType>(Base->getType())->getAddressSpace() != 1 ||
-        !UI.isUniformAtDef(Base)) {
-      Reason = "missing-uniform-global-base";
-      break;
-    }
-    const SCEV *Offset =
-        SE.getMinusSCEV(SE.getSCEV(P->getPointerOperand()), SE.getSCEV(Base));
-    if (isa<SCEVCouldNotCompute>(Offset) || !Offset->getType()->isIntegerTy()) {
-      Reason = "unknown-global-offset";
-      break;
-    }
-    ConstantRange Range = SE.getUnsignedRange(Offset);
-    APInt MaxStart(Range.getBitWidth(), UINT32_MAX - 15ULL);
-    if (Range.isWrappedSet() || Range.getUnsignedMax().ugt(MaxStart)) {
-      Reason = "unproved-i32-global-offset-range";
-      break;
-    }
+    StringRef ProducerReason;
+    AddressProofs.push_back(proveCFGV2Address(*P, SE, UI, DT, ProducerReason));
+    if (Reason.empty() && !ProducerReason.empty())
+      Reason = ProducerReason;
   }
 
   const bool OffsetProof = Reason.empty();
@@ -897,6 +1051,24 @@ static bool validateCFGV2AtomicPrerequisites(Function &F, ScalarEvolution &SE,
          << ",\"resource_proof\":" << (ResourceProof ? "true" : "false")
          << ",\"resource_reason\":\"" << ResourceReason
          << "\",\"ir_changed\":false}\n";
+  errs() << "AMDGPU-DIRECT-LDS-CFG-V2-ADDRESS {\"function\":\"" << F.getName()
+         << "\",\"producer_count\":" << Producers.size() << ",\"proven_count\":"
+         << llvm::count_if(AddressProofs,
+                           [](const auto &P) { return P.has_value(); })
+         << ",\"producers\":[";
+  for (unsigned I = 0; I != AddressProofs.size(); ++I) {
+    if (I)
+      errs() << ',';
+    errs() << "{\"index\":" << I << ",\"proved\":";
+    if (const auto &P = AddressProofs[I])
+      errs() << "true,\"residual_min\":" << P->Min
+             << ",\"residual_max\":" << P->Max
+             << ",\"complete_max\":" << P->Max + 15;
+    else
+      errs() << "false";
+    errs() << '}';
+  }
+  errs() << "],\"ir_changed\":false}\n";
   return false;
 }
 
@@ -1358,7 +1530,8 @@ bool AMDGPUAutoDirectLDSLegacy::runOnFunction(Function &F) {
                                 &AtomicProducers);
     if (DirectLDSCFGV2Atomic && Matched && hasWellFormedWavesPerEUSyntax(F))
       validateCFGV2AtomicPrerequisites(
-          F, SE, UI, *static_cast<const GCNSubtarget *>(TM.getSubtargetImpl(F)),
+          F, SE, UI, DT,
+          *static_cast<const GCNSubtarget *>(TM.getSubtargetImpl(F)),
           AtomicProducers);
   }
   if (!hasWellFormedWavesPerEUSyntax(F))
@@ -1381,7 +1554,8 @@ PreservedAnalyses AMDGPUAutoDirectLDSPass::run(Function &F,
         &AtomicProducers);
     if (DirectLDSCFGV2Atomic && Matched && hasWellFormedWavesPerEUSyntax(F))
       validateCFGV2AtomicPrerequisites(
-          F, SE, UI, *static_cast<const GCNSubtarget *>(TM.getSubtargetImpl(F)),
+          F, SE, UI, FAM.getResult<DominatorTreeAnalysis>(F),
+          *static_cast<const GCNSubtarget *>(TM.getSubtargetImpl(F)),
           AtomicProducers);
   }
   if (!hasWellFormedWavesPerEUSyntax(F))
