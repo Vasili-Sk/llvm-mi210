@@ -116,7 +116,8 @@ static std::optional<int64_t> evalInt(Value *V, unsigned Lane,
   if (V == Scalar)
     return ScalarValue;
   if (auto *C = dyn_cast<ConstantInt>(V))
-    return C->getSExtValue();
+    return C->getBitWidth() <= 64 ? std::optional<int64_t>(C->getSExtValue())
+                                  : std::nullopt;
   if (auto *II = dyn_cast<IntrinsicInst>(V)) {
     if (II->getIntrinsicID() == Intrinsic::amdgcn_workitem_id_x)
       return Lane;
@@ -126,32 +127,54 @@ static std::optional<int64_t> evalInt(Value *V, unsigned Lane,
   if (!I)
     return std::nullopt;
   if (auto *Cast = dyn_cast<CastInst>(I)) {
-    auto X = evalInt(Cast->getOperand(0), Lane, Scalar, ScalarValue);
-    if (!X)
+    if (!Cast->getSrcTy()->isIntegerTy() || !Cast->getDestTy()->isIntegerTy())
       return std::nullopt;
-    unsigned Bits = Cast->getType()->getIntegerBitWidth();
-    return APInt(Bits, *X, true).getSExtValue();
+    auto X = evalInt(Cast->getOperand(0), Lane, Scalar, ScalarValue);
+    unsigned Src = Cast->getSrcTy()->getIntegerBitWidth();
+    unsigned Dst = Cast->getDestTy()->getIntegerBitWidth();
+    if (!X || Src > 64 || Dst > 64)
+      return std::nullopt;
+    APInt Bits(Src, uint64_t(*X), false, true);
+    if (Cast->getOpcode() == Instruction::ZExt)
+      return Bits.zext(Dst).getSExtValue();
+    if (Cast->getOpcode() == Instruction::SExt)
+      return Bits.sext(Dst).getSExtValue();
+    if (Cast->getOpcode() == Instruction::Trunc)
+      return Bits.trunc(Dst).getSExtValue();
+    return std::nullopt;
   }
   if (auto *BO = dyn_cast<BinaryOperator>(I)) {
+    if (!BO->getType()->isIntegerTy() ||
+        BO->getType()->getIntegerBitWidth() > 64)
+      return std::nullopt;
     auto A = evalInt(BO->getOperand(0), Lane, Scalar, ScalarValue);
     auto B = evalInt(BO->getOperand(1), Lane, Scalar, ScalarValue);
     if (!A || !B)
       return std::nullopt;
+    // Enumerate LLVM bitvectors, not overflowing host signed arithmetic.
+    unsigned Width = BO->getType()->getIntegerBitWidth();
+    APInt L(Width, uint64_t(*A), false, true),
+        R(Width, uint64_t(*B), false, true);
     switch (BO->getOpcode()) {
     case Instruction::Add:
-      return *A + *B;
+      return (L + R).getSExtValue();
     case Instruction::Sub:
-      return *A - *B;
+      return (L - R).getSExtValue();
     case Instruction::Mul:
-      return *A * *B;
+      return (L * R).getSExtValue();
     case Instruction::Shl:
-      return uint64_t(*A) << *B;
     case Instruction::LShr:
-      return uint64_t(*A) >> *B;
+      if (R.uge(Width))
+        return std::nullopt;
+      return (BO->getOpcode() == Instruction::Shl ? L.shl(R.getZExtValue())
+                                                  : L.lshr(R.getZExtValue()))
+          .getSExtValue();
     case Instruction::And:
-      return uint64_t(*A) & uint64_t(*B);
+      return (L & R).getSExtValue();
     case Instruction::Or:
-      return uint64_t(*A) | uint64_t(*B);
+      return (L | R).getSExtValue();
+    case Instruction::Xor:
+      return (L ^ R).getSExtValue();
     default:
       return std::nullopt;
     }
@@ -166,20 +189,26 @@ static std::optional<int64_t> evalPointerOffset(Value *Ptr, const Value *Base,
                                                 int64_t ScalarValue = 0) {
   if (Ptr == Base)
     return 0;
-  auto *GEP = dyn_cast<GetElementPtrInst>(Ptr);
+  auto *GEP = dyn_cast<GEPOperator>(Ptr);
   if (!GEP)
     return std::nullopt;
   auto Result = evalPointerOffset(GEP->getPointerOperand(), Base, Lane, DL,
                                   Scalar, ScalarValue);
   if (!Result)
     return std::nullopt;
+  unsigned Bits = DL.getIndexSizeInBits(GEP->getPointerAddressSpace());
+  if (Bits > 64)
+    return std::nullopt;
+  APInt Offset(Bits, uint64_t(*Result), false, true);
   auto GTI = gep_type_begin(GEP);
   for (Value *Index : GEP->indices()) {
     if (StructType *ST = GTI.getStructTypeOrNull()) {
       auto *CI = dyn_cast<ConstantInt>(Index);
       if (!CI)
         return std::nullopt;
-      *Result += DL.getStructLayout(ST)->getElementOffset(CI->getZExtValue());
+      Offset += APInt(
+          Bits, DL.getStructLayout(ST)->getElementOffset(CI->getZExtValue()),
+          false, true);
     } else {
       auto N = evalInt(Index, Lane, Scalar, ScalarValue);
       if (!N)
@@ -187,11 +216,12 @@ static std::optional<int64_t> evalPointerOffset(Value *Ptr, const Value *Base,
       TypeSize Size = DL.getTypeAllocSize(GTI.getIndexedType());
       if (Size.isScalable())
         return std::nullopt;
-      *Result += *N * int64_t(Size.getFixedValue());
+      Offset += APInt(Bits, uint64_t(*N), false, true) *
+                APInt(Bits, Size.getFixedValue(), false, true);
     }
     ++GTI;
   }
-  return Result;
+  return Offset.getSExtValue();
 }
 
 struct CFGV2Access {
@@ -876,6 +906,9 @@ static bool isAvailableUniformSCEV(const SCEV *S, LoadInst &P,
   }
   if (auto *C = dyn_cast<SCEVCastExpr>(S))
     return isAvailableUniformSCEV(C->getOperand(), P, UI, DT, RequireUniform);
+  if (auto *D = dyn_cast<SCEVUDivExpr>(S))
+    return isa<SCEVConstant>(D->getRHS()) && !D->getRHS()->isZero() &&
+           isAvailableUniformSCEV(D->getLHS(), P, UI, DT, RequireUniform);
   if (isa<SCEVAddExpr, SCEVMulExpr>(S)) {
     for (const SCEV *Op : cast<SCEVNAryExpr>(S)->operands())
       if (!isAvailableUniformSCEV(Op, P, UI, DT, RequireUniform))
@@ -943,6 +976,10 @@ static ConstantRange getCFGV2ResidualRange(const SCEV *S, Function &F,
       return Range.intersectWith(Op.signExtend(Bits));
     return Range.intersectWith(Op.truncate(Bits));
   }
+  if (auto *D = dyn_cast<SCEVUDivExpr>(S))
+    return Range.intersectWith(
+        getCFGV2ResidualRange(D->getLHS(), F, SE)
+            .udiv(getCFGV2ResidualRange(D->getRHS(), F, SE)));
   if (isa<SCEVAddExpr, SCEVMulExpr>(S)) {
     auto *N = cast<SCEVNAryExpr>(S);
     ConstantRange Result = getCFGV2ResidualRange(N->getOperand(0), F, SE);
@@ -1145,6 +1182,83 @@ struct CFGV2PublicationPlan {
   DenseMap<const Instruction *, unsigned> Ordinal;
 };
 
+// Check the full write-publication interval, not only delayed source reads.
+// Every permitted source read must already have its address and motion proof.
+static StringRef checkCFGV2PublicationWindow(Instruction *FirstStore,
+                                             Instruction *PublishRelease,
+                                             ArrayRef<StoreInst *> Stores,
+                                             ArrayRef<LoadInst *> Loads) {
+  for (Instruction *I = FirstStore; I != PublishRelease; I = I->getNextNode()) {
+    if (auto *Store = dyn_cast<StoreInst>(I)) {
+      if (Store->isSimple() && is_contained(Stores, Store))
+        continue;
+      return "publication-window-memory-effect";
+    }
+    if (auto *Load = dyn_cast<LoadInst>(I)) {
+      if (Load->isSimple() && Load->getPointerAddressSpace() == 1 &&
+          is_contained(Loads, Load))
+        continue;
+      return "publication-window-memory-effect";
+    }
+    if (isa<DbgInfoIntrinsic>(I))
+      continue;
+    if (auto *Call = dyn_cast<CallBase>(I)) {
+      if (isa<IntrinsicInst>(Call) && !Call->isConvergent() &&
+          Call->hasFnAttr(Attribute::Speculatable) &&
+          !Call->mayHaveSideEffects() && !Call->mayReadOrWriteMemory())
+        continue;
+      return "publication-window-call-or-order-effect";
+    }
+    if (isa<FenceInst>(I) || I->mayHaveSideEffects() ||
+        I->mayReadOrWriteMemory())
+      return "publication-window-call-or-order-effect";
+  }
+  return {};
+}
+
+static StringRef proveCFGV2DelayedRead(LoadInst *L, Instruction *InsertBefore,
+                                       DominatorTree &DT, AAResults &AA,
+                                       SyncScope::ID Scope) {
+  if (!DT.dominates(L, InsertBefore) ||
+      !DT.dominates(L->getPointerOperand(), InsertBefore))
+    return "unavailable-publication-address";
+  // Ordinary loads have no ordering of their own. Check every crossed
+  // instruction, including fence synchronization effects, with actual AA.
+  // The original readonly+noalias argument permits AA to prove invariance.
+  // No local-write scan can replace that fact for external synchronization.
+  MemoryLocation Location = MemoryLocation::get(L);
+  for (Instruction *I = L->getNextNode(); I != InsertBefore;
+       I = I->getNextNode()) {
+    if (!I)
+      return "unreachable-publication-point";
+    if (auto *Other = dyn_cast<LoadInst>(I))
+      if (!Other->isSimple())
+        return "forbidden-memory-order-boundary";
+    if (auto *Other = dyn_cast<StoreInst>(I))
+      if (!Other->isSimple())
+        return "forbidden-memory-order-boundary";
+    if (auto *Fence = dyn_cast<FenceInst>(I))
+      if (Fence->getSyncScopeID() != Scope ||
+          (Fence->getOrdering() != AtomicOrdering::Acquire &&
+           Fence->getOrdering() != AtomicOrdering::Release))
+        return "forbidden-memory-order-boundary";
+    if (auto *Call = dyn_cast<CallBase>(I)) {
+      auto *II = dyn_cast<IntrinsicInst>(Call);
+      if (!II || (Call->mayHaveSideEffects() &&
+                  II->getIntrinsicID() != Intrinsic::amdgcn_s_barrier))
+        return "unknown-motion-side-effect";
+    }
+    if (isModSet(AA.getModRefInfo(I, Location)))
+      return isa<FenceInst>(I) ? "unproved-fence-source-invariance"
+                               : "possibly-aliasing-source-write";
+  }
+  // An alias-scope label or an ABI offset cannot identify this argument.
+  auto *Arg = dyn_cast<Argument>(getUnderlyingObject(L->getPointerOperand()));
+  if (!Arg || !Arg->hasNoAliasAttr() || !Arg->onlyReadsMemory())
+    return "unavailable-readonly-noalias-provenance";
+  return {};
+}
+
 static std::optional<CFGV2PublicationPlan>
 buildCFGV2PublicationPlan(Function &F, ArrayRef<LoadInst *> Loads,
                           ScalarEvolution &SE, UniformityInfo &UI,
@@ -1280,78 +1394,19 @@ buildCFGV2PublicationPlan(Function &F, ArrayRef<LoadInst *> Loads,
     }
     if (llvm::any_of(P.Consumers, [](auto *R) { return R == nullptr; }))
       return Reject("missing-logical-consumer");
-    if (!DT.dominates(L, Events.InsertBefore) ||
-        !DT.dominates(L->getPointerOperand(), Events.InsertBefore))
-      return Reject("unavailable-publication-address");
-    // Ordinary loads have no ordering of their own. Check every crossed
-    // instruction, including fence synchronization effects, with actual AA.
-    // The original readonly+noalias argument permits AA to prove invariance.
-    // No local-write scan can replace that fact for external synchronization.
-    MemoryLocation Location = MemoryLocation::get(L);
-    for (Instruction *I = L->getNextNode(); I != Events.InsertBefore;
-         I = I->getNextNode()) {
-      if (!I)
-        return Reject("unreachable-publication-point");
-      if (auto *Other = dyn_cast<LoadInst>(I))
-        if (!Other->isSimple())
-          return Reject("forbidden-memory-order-boundary");
-      if (auto *Other = dyn_cast<StoreInst>(I))
-        if (!Other->isSimple())
-          return Reject("forbidden-memory-order-boundary");
-      if (auto *Fence = dyn_cast<FenceInst>(I))
-        if (Fence->getSyncScopeID() != Scope ||
-            (Fence->getOrdering() != AtomicOrdering::Acquire &&
-             Fence->getOrdering() != AtomicOrdering::Release))
-          return Reject("forbidden-memory-order-boundary");
-      if (auto *Call = dyn_cast<CallBase>(I)) {
-        auto *II = dyn_cast<IntrinsicInst>(Call);
-        if (!II || (Call->mayHaveSideEffects() &&
-                    II->getIntrinsicID() != Intrinsic::amdgcn_s_barrier))
-          return Reject("unknown-motion-side-effect");
-      }
-      if (isModSet(AA.getModRefInfo(I, Location)))
-        return Reject(isa<FenceInst>(I) ? "unproved-fence-source-invariance"
-                                        : "possibly-aliasing-source-write");
-    }
-    // An alias-scope label or an ABI offset cannot identify this argument.
-    auto *Arg = dyn_cast<Argument>(getUnderlyingObject(L->getPointerOperand()));
-    if (!Arg || !Arg->hasNoAliasAttr() || !Arg->onlyReadsMemory())
-      return Reject("unavailable-readonly-noalias-provenance");
+    if (StringRef R =
+            proveCFGV2DelayedRead(L, Events.InsertBefore, DT, AA, Scope);
+        !R.empty())
+      return Reject(R);
     Plan.Producers.push_back(P);
   }
   FailedProducer = UINT_MAX;
   for (unsigned S = 0; S != Plan.Stages.size(); ++S) {
-    // All six direct writes move to the first old store, not merely the
-    // corresponding global reads. Nothing in this complete publication window
-    // may observe a partially published tile or introduce an ordering boundary.
-    // Permitted producer reads have already passed every motion/address proof.
-    for (Instruction *I = Stores[S * 24]; I != Plan.Stages[S].PublishRelease;
-         I = I->getNextNode()) {
-      if (auto *Store = dyn_cast<StoreInst>(I)) {
-        if (Store->isSimple() &&
-            is_contained(ArrayRef(Stores).slice(S * 24, 24), Store))
-          continue;
-        return Reject("publication-window-memory-effect");
-      }
-      if (auto *Load = dyn_cast<LoadInst>(I)) {
-        if (Load->isSimple() && Load->getPointerAddressSpace() == 1 &&
-            is_contained(Loads, Load))
-          continue;
-        return Reject("publication-window-memory-effect");
-      }
-      if (isa<DbgInfoIntrinsic>(I))
-        continue;
-      if (auto *Call = dyn_cast<CallBase>(I)) {
-        if (isa<IntrinsicInst>(Call) && !Call->isConvergent() &&
-            Call->hasFnAttr(Attribute::Speculatable) &&
-            !Call->mayHaveSideEffects() && !Call->mayReadOrWriteMemory())
-          continue;
-        return Reject("publication-window-call-or-order-effect");
-      }
-      if (isa<FenceInst>(I) || I->mayHaveSideEffects() ||
-          I->mayReadOrWriteMemory())
-        return Reject("publication-window-call-or-order-effect");
-    }
+    if (StringRef R = checkCFGV2PublicationWindow(
+            Stores[S * 24], Plan.Stages[S].PublishRelease,
+            ArrayRef(Stores).slice(S * 24, 24), Loads);
+        !R.empty())
+      return Reject(R);
   }
   return Plan;
 }
@@ -1689,6 +1744,9 @@ static bool canExpandCFGV2Address(const SCEV *S) {
     return true;
   if (auto *C = dyn_cast<SCEVIntegralCastExpr>(S))
     return canExpandCFGV2Address(C->getOperand());
+  if (auto *D = dyn_cast<SCEVUDivExpr>(S))
+    return isa<SCEVConstant>(D->getRHS()) && !D->getRHS()->isZero() &&
+           canExpandCFGV2Address(D->getLHS());
   if (isa<SCEVAddExpr, SCEVMulExpr>(S)) {
     for (const SCEV *Op : cast<SCEVNAryExpr>(S)->operands())
       if (!canExpandCFGV2Address(Op))
@@ -1717,6 +1775,9 @@ static Value *expandCFGV2Address(const SCEV *S, IRBuilder<> &B,
       V = B.CreateSExt(Op, S->getType());
     else
       V = B.CreateTrunc(Op, S->getType());
+  } else if (auto *D = dyn_cast<SCEVUDivExpr>(S)) {
+    V = B.CreateUDiv(expandCFGV2Address(D->getLHS(), B, Cache),
+                     expandCFGV2Address(D->getRHS(), B, Cache));
   } else {
     auto *N = cast<SCEVNAryExpr>(S);
     Value *Pointer = nullptr;
@@ -1737,8 +1798,8 @@ static Value *expandCFGV2Address(const SCEV *S, IRBuilder<> &B,
   return V;
 }
 
-static bool applyCFGV2Publication(Function &F, const CFGV2PublicationPlan &Plan,
-                                  DominatorTree &DT) {
+static bool emitCFGV2Publication(Function &F, const CFGV2PublicationPlan &Plan,
+                                 DominatorTree &DT) {
   IntrinsicInst *TID = nullptr;
   for (Instruction &I : instructions(F))
     if (auto *II = dyn_cast<IntrinsicInst>(&I))
@@ -1779,6 +1840,13 @@ static bool applyCFGV2Publication(Function &F, const CFGV2PublicationPlan &Plan,
     B.CreateCall(Intrinsic,
                  {Base, Offset, LDSBase, B.getInt32(16), B.getInt32(0)});
   }
+  return true;
+}
+
+static bool applyCFGV2Publication(Function &F, const CFGV2PublicationPlan &Plan,
+                                  DominatorTree &DT) {
+  if (!emitCFGV2Publication(F, Plan, DT))
+    return false;
   // No old value is removed until every new call exists.
   for (const auto &P : Plan.Producers)
     for (StoreInst *S : P.Stores)
@@ -1791,10 +1859,444 @@ static bool applyCFGV2Publication(Function &F, const CFGV2PublicationPlan &Plan,
   return true;
 }
 
+// A coupled K-fragment pair is the smallest complete CK b128 remap. Each
+// transport reads four words, two of which feed the original vectors. The
+// other two are explicitly unused transport, not a dead DS operation.
+struct CFGV2B128Pair {
+  std::array<LoadInst *, 2> Reads{};
+  unsigned Stage = 0, Repeat = 0;
+  bool IsB = false;
+};
+struct CFGV2B128Plan {
+  CFGV2PublicationPlan Publication;
+  SmallVector<CFGV2B128Pair, 24> Pairs;
+};
+
+static unsigned ckB128Byte(unsigned Row, unsigned K0) {
+  // CK gfx9 LDS descriptor: MLdsLayer=128/KPerBlock=2, then XOR.
+  return 128 * (Row >> 1) + 16 * ((2 * K0 + (Row & 1)) ^ ((Row >> 1) & 7));
+}
+
+static unsigned ckB128ReaderByte(unsigned T, unsigned Site) {
+  unsigned Lane = T & 63, Wave = T / 64;
+  bool IsB = Site >= 8;
+  unsigned Repeat = IsB ? (Site - 8) / 2 : Site / 2;
+  unsigned Row = (2 * Repeat + (IsB ? Wave % 2 : Wave / 2)) * 32 + (Lane & 31);
+  return (IsB ? 16384 : 0) + ckB128Byte(Row, 2 * (Lane >> 5) + Site % 2);
+}
+
+static std::optional<CFGV2B128Plan>
+buildCFGV2B128Plan(Function &F, ScalarEvolution &SE, UniformityInfo &UI,
+                   DominatorTree &DT, AAResults &AA, const GCNSubtarget &ST,
+                   StringRef &Reason) {
+  auto Reject = [&](StringRef R) -> std::optional<CFGV2B128Plan> {
+    Reason = R;
+    return std::nullopt;
+  };
+  if (F.size() != 1 || ST.getCPU() != "gfx90a" || ST.getWavefrontSize() != 64 ||
+      AMDGPU::getIntegerPairAttribute(F, "amdgpu-flat-work-group-size", {0, 0},
+                                      true)
+              .second != 256)
+    return Reject("unsupported-b128-region");
+  const auto Layout = DirectLDSLayout::create("gfx90a", 64, 16);
+  const DataLayout &DL = F.getDataLayout();
+  CFGV2B128Plan Result;
+  auto &Plan = Result.Publication;
+  SmallVector<LoadInst *, 24> Loads;
+  SmallVector<StoreInst *, 24> Stores;
+  SmallVector<LoadInst *, 48> Reads;
+  SmallVector<Instruction *, 8> Barriers;
+  unsigned Fences = 0, MFMA = 0;
+  auto IsVector = [](Type *T) {
+    auto *V = dyn_cast<FixedVectorType>(T);
+    return V && V->getNumElements() == 4 &&
+           V->getElementType()->isIntegerTy(32);
+  };
+  for (Instruction &I : instructions(F)) {
+    Plan.Ordinal[&I] = Plan.Ordinal.size();
+    Value *Ptr = nullptr;
+    if (isa<AllocaInst>(I))
+      return Reject("unsupported-b128-private-memory");
+    if (auto *L = dyn_cast<LoadInst>(&I)) {
+      if (!L->isSimple() || L->getMetadata(LLVMContext::MD_nontemporal) ||
+          !IsVector(L->getType()) || L->getAlign() < Align(16))
+        return Reject("unsupported-b128-load");
+      if (L->getPointerAddressSpace() == 1)
+        Loads.push_back(L);
+      else if (L->getPointerAddressSpace() == 3) {
+        Reads.push_back(L);
+        Ptr = L->getPointerOperand();
+      } else
+        return Reject("unsupported-b128-load-space");
+    }
+    if (auto *S = dyn_cast<StoreInst>(&I)) {
+      if (!S->isSimple() || S->getMetadata(LLVMContext::MD_nontemporal))
+        return Reject("unsupported-b128-store");
+      if (S->getPointerAddressSpace() == 3) {
+        if (!IsVector(S->getValueOperand()->getType()) ||
+            S->getAlign() < Align(16))
+          return Reject("unsupported-b128-producer-store");
+        Stores.push_back(S);
+        Ptr = S->getPointerOperand();
+      } else if (S->getPointerAddressSpace() != 1)
+        return Reject("unsupported-b128-store-space");
+    }
+    if (Ptr) {
+      auto *GV = dyn_cast<GlobalVariable>(getUnderlyingObject(Ptr));
+      if (!GV || (Plan.Tile && Plan.Tile != GV))
+        return Reject("unknown-b128-destination-alias");
+      Plan.Tile = GV;
+    }
+    if (isa<FenceInst>(I))
+      ++Fences;
+    if (auto *Call = dyn_cast<CallBase>(&I)) {
+      auto *II = dyn_cast<IntrinsicInst>(Call);
+      if (!II)
+        return Reject("unknown-b128-call");
+      switch (II->getIntrinsicID()) {
+      case Intrinsic::amdgcn_s_barrier:
+        Barriers.push_back(II);
+        break;
+      case Intrinsic::amdgcn_mfma_i32_32x32x8i8:
+        ++MFMA;
+        for (unsigned N = 3; N != 6; ++N)
+          if (!match(II->getArgOperand(N), m_Zero()))
+            return Reject("unsupported-b128-mfma-modifiers");
+        break;
+      case Intrinsic::amdgcn_workitem_id_x:
+      case Intrinsic::amdgcn_workgroup_id_x:
+        break;
+      default:
+        if (!isa<DbgInfoIntrinsic>(II) &&
+            (II->isConvergent() || !II->hasFnAttr(Attribute::Speculatable) ||
+             II->mayHaveSideEffects() || II->mayReadOrWriteMemory()))
+          return Reject("unclassified-b128-effect");
+      }
+    }
+  }
+  if (!Plan.Tile || Loads.size() != 24 || Stores.size() != 24 ||
+      Reads.size() != 48 || Barriers.size() != 8 || Fences != 16 || MFMA != 256)
+    return Reject("incomplete-b128-events");
+  auto Size = DL.getTypeAllocSize(Plan.Tile->getValueType());
+  if (Size.isScalable() || Size.getFixedValue() != 24576 ||
+      Plan.Tile->getAlign().valueOrOne() < Align(16) ||
+      DL.getIndexSizeInBits(3) != 32 ||
+      DL.isNonIntegralPointerType(Plan.Tile->getType()))
+    return Reject("unsupported-b128-tile");
+  SmallVector<Value *, 32> Worklist{Plan.Tile};
+  SmallPtrSet<Value *, 32> Seen;
+  while (!Worklist.empty()) {
+    Value *V = Worklist.pop_back_val();
+    if (!Seen.insert(V).second)
+      continue;
+    for (User *U : V->users()) {
+      if (isa<GetElementPtrInst>(U) ||
+          (isa<ConstantExpr>(U) &&
+           cast<ConstantExpr>(U)->getOpcode() == Instruction::GetElementPtr)) {
+        Worklist.push_back(cast<Value>(U));
+        continue;
+      }
+      if (auto *L = dyn_cast<LoadInst>(U))
+        if (L->getFunction() == &F && L->getPointerOperand() == V &&
+            is_contained(Reads, L))
+          continue;
+      if (auto *S = dyn_cast<StoreInst>(U))
+        if (S->getFunction() == &F && S->getPointerOperand() == V &&
+            is_contained(Stores, S))
+          continue;
+      return Reject("escaping-b128-tile");
+    }
+  }
+  const auto Scope = F.getContext().getOrInsertSyncScopeID("workgroup");
+  for (unsigned S = 0; S != 4; ++S) {
+    auto *PB = Barriers[2 * S], *CB = Barriers[2 * S + 1];
+    auto *PR = dyn_cast_or_null<FenceInst>(PB->getPrevNode());
+    auto *PA = dyn_cast_or_null<FenceInst>(PB->getNextNode());
+    auto *CR = dyn_cast_or_null<FenceInst>(CB->getPrevNode());
+    auto *CA = dyn_cast_or_null<FenceInst>(CB->getNextNode());
+    auto IsFence = [&](FenceInst *I, AtomicOrdering O) {
+      return I && I->getSyncScopeID() == Scope && I->getOrdering() == O;
+    };
+    if (!IsFence(PR, AtomicOrdering::Release) ||
+        !IsFence(PA, AtomicOrdering::Acquire) ||
+        !IsFence(CR, AtomicOrdering::Release) ||
+        !IsFence(CA, AtomicOrdering::Acquire))
+      return Reject("unsupported-publication-fence-order");
+    unsigned FS = Plan.Ordinal[Stores[S * 6]],
+             LS = Plan.Ordinal[Stores[S * 6 + 5]];
+    unsigned FR = Plan.Ordinal[Reads[S * 12]],
+             LR = Plan.Ordinal[Reads[S * 12 + 11]];
+    if (!(LS < Plan.Ordinal[PR] && Plan.Ordinal[PA] < FR &&
+          LR < Plan.Ordinal[CR]) ||
+        (S && Plan.Ordinal[Plan.Stages.back().ConsumeAcquire] >= FS))
+      return Reject("overlapping-b128-destination-lifetime");
+    unsigned FL = UINT_MAX, LL = 0, StageMFMA = 0;
+    Instruction *MathEnd =
+        S == 3 ? F.getEntryBlock().getTerminator() : Stores[(S + 1) * 6];
+    for (Instruction *I = PA->getNextNode(); I != MathEnd;
+         I = I->getNextNode()) {
+      if (isa<StoreInst>(I) &&
+          cast<StoreInst>(I)->getPointerAddressSpace() == 3)
+        return Reject("b128-reader-window-write");
+      if (auto *II = dyn_cast<IntrinsicInst>(I))
+        StageMFMA +=
+            II->getIntrinsicID() == Intrinsic::amdgcn_mfma_i32_32x32x8i8;
+    }
+    if (StageMFMA != 64)
+      return Reject("incomplete-b128-mfma-stage");
+    // Prove the actual old vector stores form one bijective 24576-byte tile.
+    std::array<int, 6144> Writers;
+    Writers.fill(-1);
+    for (unsigned G = 0; G != 6; ++G) {
+      auto *Store = Stores[S * 6 + G];
+      auto *L = dyn_cast<LoadInst>(Store->getValueOperand());
+      if (!L || !is_contained(Loads, L) || !L->hasOneUse())
+        return Reject("extra-b128-producer-payload-use");
+      for (unsigned T = 0; T != 256; ++T) {
+        auto Byte =
+            evalPointerOffset(Store->getPointerOperand(), Plan.Tile, T, DL);
+        unsigned Row = (G < 4 ? 4 : 2) * (T >> 2) + (G < 4 ? G : G - 4);
+        unsigned Expected = (G < 4 ? 0 : 16384) + ckB128Byte(Row, T & 3);
+        if (!Byte || *Byte != Expected || Expected + 15 >= 24576)
+          return Reject("unproved-b128-producer-map");
+        for (unsigned J = 0; J != 4; ++J) {
+          int &Cell = Writers[(Expected + 4 * J) / 4];
+          if (Cell != -1)
+            return Reject("duplicate-b128-producer-word");
+          Cell = (G * 256 + T) * 4 + J;
+        }
+      }
+      StringRef R;
+      auto Address = proveCFGV2Address(*L, SE, UI, DT, R);
+      if (!Address)
+        return Reject(R);
+      if (StringRef R = proveCFGV2DelayedRead(L, Stores[S * 6], DT, AA, Scope);
+          !R.empty())
+        return Reject(R);
+      if (S &&
+          !SE.getMinusSCEV(
+                 SE.getSCEV(L->getPointerOperand()),
+                 SE.getAddExpr(
+                     SE.getSCEV(Plan.Producers[G].Load->getPointerOperand()),
+                     SE.getConstant(Type::getInt64Ty(F.getContext()), 64 * S)))
+               ->isZero())
+        return Reject("unproved-b128-stage-source-equality");
+      CFGV2PublicationProducer P{L, *Address, {}, {}, {}, int64_t(4096 * G), S};
+      P.Stores.fill(Store);
+      Plan.Producers.push_back(P);
+      FL = std::min(FL, Plan.Ordinal[L]);
+      LL = std::max(LL, Plan.Ordinal[L]);
+    }
+    if (is_contained(Writers, -1))
+      return Reject("incomplete-b128-producer-coverage");
+    Plan.Stages.push_back(
+        {Stores[S * 6], PR, PB, PA, CR, CB, CA, FL, LL, FS, LS, FR, LR});
+    std::array<LoadInst *, 12> Sites{};
+    std::array<unsigned, 6144> Coverage{};
+    for (LoadInst *Read : ArrayRef(Reads).slice(S * 12, 12)) {
+      std::optional<unsigned> Site;
+      for (unsigned Q = 0; Q != 12; ++Q) {
+        bool Match = true;
+        for (unsigned T = 0; Match && T != 256; ++T) {
+          auto Byte =
+              evalPointerOffset(Read->getPointerOperand(), Plan.Tile, T, DL);
+          Match = Byte && *Byte == ckB128ReaderByte(T, Q);
+        }
+        if (Match) {
+          if (Site)
+            return Reject("ambiguous-b128-reader");
+          Site = Q;
+        }
+      }
+      if (!Site || Sites[*Site])
+        return Reject("missing-or-duplicate-b128-reader");
+      Sites[*Site] = Read;
+      for (unsigned T = 0; T != 256; ++T)
+        for (unsigned J = 0; J != 4; ++J)
+          ++Coverage[(ckB128ReaderByte(T, *Site) + 4 * J) / 4];
+    }
+    if (llvm::any_of(Sites, [](auto *R) { return !R; }) ||
+        llvm::any_of(Coverage, [](unsigned N) { return N != 2; }))
+      return Reject("incomplete-b128-logical-coverage");
+    for (unsigned Q = 0; Q != 12; Q += 2) {
+      CFGV2B128Pair Pair{
+          {Sites[Q], Sites[Q + 1]}, S, Q < 8 ? Q / 2 : (Q - 8) / 2, Q >= 8};
+      if (!DT.dominates(Pair.Reads[0], Pair.Reads[1]))
+        return Reject("unsupported-b128-pair-order");
+      for (unsigned T = 0; T != 256; ++T) {
+        int I0 = Writers[ckB128ReaderByte(T, Q) / 4];
+        int I1 = Writers[ckB128ReaderByte(T, Q + 1) / 4];
+        unsigned G0 = unsigned(I0) / 1024, G1 = unsigned(I1) / 1024;
+        unsigned T0 = (unsigned(I0) / 4) % 256, T1 = (unsigned(I1) / 4) % 256;
+        if (I0 < 0 || I1 < 0 || G0 != G1 || (T0 & ~3u) != (T1 & ~3u) ||
+            T1 != T0 + 1 || (T0 & 3) != 2 * ((T & 63) >> 5))
+          return Reject("unproved-b128-pair-identity");
+        SmallVector<uint64_t, 4> Addresses;
+        for (unsigned J = 0; J != 4; ++J) {
+          uint64_t Base = G0 * 4096 + (T0 / 64) * Layout->getFootprintBytes();
+          uint64_t Plane = Base + *Layout->getByteOffset((T0 % 64) & ~3u, J);
+          if (Plane % 16 || Plane + 15 >= 24576 ||
+              is_contained(Addresses, Plane))
+            return Reject("unproved-b128-transport-footprint");
+          Addresses.push_back(Plane);
+          // Check the exact inverse and arithmetic used by the IR builder,
+          // independently against actual writer identities and the layout.
+          unsigned Off = ckB128ReaderByte(T, Q) - (Pair.IsB ? 16384 : 0);
+          unsigned HalfRow = Off >> 7;
+          unsigned KLayer = ((Off >> 4) & 7) ^ (HalfRow & 7);
+          unsigned Row = 2 * HalfRow + (KLayer & 1);
+          unsigned K0 = KLayer >> 1;
+          unsigned Producer = 4 * (Row >> (Pair.IsB ? 1 : 2)) + K0;
+          uint64_t Emitted =
+              (Pair.IsB ? 16384 : 0) + (Row & (Pair.IsB ? 1 : 3)) * 4096 +
+              (Producer >> 6) * Layout->getFootprintBytes() +
+              ((Producer >> 2) & 15) * *Layout->getByteOffset(4, 0) +
+              *Layout->getByteOffset(0, J);
+          if (Emitted != Plane || Producer != T0 || (K0 & 2) != (T0 & 3))
+            return Reject("unproved-b128-emitted-inverse");
+          for (unsigned K = 0; K != 2; ++K) {
+            unsigned Producer = K ? T1 : T0;
+            auto Word =
+                Layout->getSourceWord(Plane - Base + 4 * (Producer & 3));
+            if (!Word || Word->Lane != Producer % 64 || Word->PayloadWord != J)
+              return Reject("unproved-b128-transport-payload");
+          }
+        }
+      }
+      Result.Pairs.push_back(Pair);
+    }
+  }
+  SmallPtrSet<LoadInst *, 32> UniqueLoads;
+  for (const auto &P : Plan.Producers)
+    if (!UniqueLoads.insert(P.Load).second)
+      return Reject("duplicate-b128-producer-identity");
+  for (unsigned S = 0; S != 4; ++S)
+    if (StringRef R = checkCFGV2PublicationWindow(
+            Stores[S * 6], Plan.Stages[S].PublishRelease,
+            ArrayRef(Stores).slice(S * 6, 6), Loads);
+        !R.empty())
+      return Reject(R);
+  return Result;
+}
+
+static bool applyCFGV2B128Plan(Function &F, const CFGV2B128Plan &Bridge,
+                               DominatorTree &DT) {
+  const auto &Plan = Bridge.Publication;
+  if (!emitCFGV2Publication(F, Plan, DT))
+    return false;
+  auto Layout = *DirectLDSLayout::create("gfx90a", 64, 16);
+  // Every footprint, pair, logical value, and expansion form was validated.
+  // Reconstruct both vectors together. Each distinct b128 supplies two words.
+  for (const auto &Pair : Bridge.Pairs) {
+    IRBuilder<> B(Pair.Reads[0]);
+    Value *Off = B.CreateSub(
+        B.CreatePtrToInt(Pair.Reads[0]->getPointerOperand(), B.getInt32Ty()),
+        B.CreatePtrToInt(Plan.Tile, B.getInt32Ty()));
+    if (Pair.IsB)
+      Off = B.CreateSub(Off, B.getInt32(16384));
+    Value *HalfRow = B.CreateLShr(Off, 7);
+    Value *KLayer =
+        B.CreateXor(B.CreateAnd(B.CreateLShr(Off, 4), B.getInt32(7)),
+                    B.CreateAnd(HalfRow, B.getInt32(7)));
+    Value *Row = B.CreateAdd(B.CreateMul(HalfRow, B.getInt32(2)),
+                             B.CreateAnd(KLayer, B.getInt32(1)));
+    Value *K0 = B.CreateLShr(KLayer, 1);
+    Value *Producer = B.CreateAdd(
+        B.CreateMul(B.CreateLShr(Row, Pair.IsB ? 1 : 2), B.getInt32(4)), K0);
+    Value *Group = B.CreateAnd(Row, B.getInt32(Pair.IsB ? 1 : 3));
+    Value *Base =
+        B.CreateAdd(B.CreateMul(Group, B.getInt32(4096)),
+                    B.CreateMul(B.CreateLShr(Producer, 6),
+                                B.getInt32(Layout.getFootprintBytes())));
+    Base = B.CreateAdd(
+        Base,
+        B.CreateMul(B.CreateAnd(B.CreateLShr(Producer, 2), B.getInt32(15)),
+                    B.getInt32(*Layout.getByteOffset(4, 0))));
+    if (Pair.IsB)
+      Base = B.CreateAdd(Base, B.getInt32(16384));
+    std::array<Value *, 4> Planes;
+    for (unsigned J = 0; J != 4; ++J) {
+      Value *Byte = B.CreateAdd(Base, B.getInt32(*Layout.getByteOffset(0, J)));
+      Planes[J] = B.CreateAlignedLoad(
+          Pair.Reads[0]->getType(), B.CreateGEP(B.getInt8Ty(), Plan.Tile, Byte),
+          Align(16), "ck.transport");
+    }
+    for (unsigned K = 0; K != 2; ++K) {
+      Value *V = PoisonValue::get(Pair.Reads[K]->getType());
+      Value *Index = B.CreateAdd(B.CreateAnd(K0, B.getInt32(2)), B.getInt32(K));
+      for (unsigned J = 0; J != 4; ++J)
+        V = B.CreateInsertElement(V, B.CreateExtractElement(Planes[J], Index),
+                                  B.getInt32(J));
+      Pair.Reads[K]->replaceAllUsesWith(V);
+    }
+  }
+  // No old memory event is removed until all 24 calls and all remaps exist.
+  for (const auto &Pair : Bridge.Pairs)
+    for (LoadInst *Read : Pair.Reads)
+      Read->eraseFromParent();
+  for (const auto &P : Plan.Producers)
+    P.Stores[0]->eraseFromParent();
+  for (const auto &P : Plan.Producers)
+    P.Load->eraseFromParent();
+  return true;
+}
+
+static bool runCFGV2B128(Function &F, ScalarEvolution &SE, UniformityInfo &UI,
+                         DominatorTree &DT, AAResults &AA,
+                         const GCNSubtarget &ST) {
+  StringRef Reason;
+  const auto Plan = buildCFGV2B128Plan(F, SE, UI, DT, AA, ST, Reason);
+  const auto [Resources, Cost] =
+      reportCFGV2ResourceCost(F, Plan ? &Plan->Publication : nullptr, ST);
+  bool Selected =
+      Plan && Resources &&
+      allowsDirectLDSUnknownCostExperiment(
+          DirectLDSCFGV2Atomic, DirectLDSCFGV2AllowUnknownCost, Cost);
+  bool Changed = Selected && applyCFGV2B128Plan(F, *Plan, DT);
+  errs() << "AMDGPU-DIRECT-LDS-CFG-V2-B128 {\"function\":\"" << F.getName()
+         << "\",\"legal\":" << (Plan ? "true" : "false") << ",\"reason\":\""
+         << (Plan ? "" : Reason)
+         << "\",\"pairs\":" << (Plan ? Plan->Pairs.size() : 0)
+         << ",\"producers\":" << (Plan ? Plan->Publication.Producers.size() : 0)
+         << ",\"reader_width_bytes\":16,\"old_reads_per_stage\":12,"
+            "\"transport_reads_per_stage\":24,\"used_words_per_transport\":2,"
+            "\"unused_words_per_transport\":2,\"mfma_per_stage\":64,"
+            "\"automatic_eligible\":false,\"ir_changed\":"
+         << (Changed ? "true" : "false") << ",\"producer_proofs\":[";
+  if (Plan) {
+    const auto &P = Plan->Publication;
+    for (unsigned I = 0; I != P.Producers.size(); ++I) {
+      const auto &V = P.Producers[I];
+      if (I)
+        errs() << ',';
+      errs() << "{\"index\":" << I << ",\"stage\":" << V.Stage
+             << ",\"group_base\":" << V.GroupBase
+             << ",\"old_load\":" << P.Ordinal.lookup(V.Load)
+             << ",\"old_store\":" << P.Ordinal.lookup(V.Stores[0])
+             << ",\"insert_before\":"
+             << P.Ordinal.lookup(P.Stages[V.Stage].InsertBefore)
+             << ",\"residual_min\":" << V.Address.Min
+             << ",\"residual_max\":" << V.Address.Max
+             << ",\"complete_max\":" << V.Address.Max + 15
+             << ",\"source_equality\":true,\"motion_proved\":true}";
+    }
+  }
+  errs() << "],\"logical_words_per_workgroup_stage\":12288,"
+            "\"physical_source_words_per_stage\":6144,"
+            "\"additional_b128_reads_per_region\":48,"
+            "\"publication_windows_proved\":"
+         << (Plan ? 4 : 0) << "}\n";
+  return Changed;
+}
+
 static bool runCFGV2Publication(Function &F, ScalarEvolution &SE,
                                 UniformityInfo &UI, DominatorTree &DT,
                                 PostDominatorTree &PDT, AAResults &AA,
                                 const GCNSubtarget &ST) {
+  for (Instruction &I : instructions(F))
+    if (auto *II = dyn_cast<IntrinsicInst>(&I))
+      if (II->getIntrinsicID() == Intrinsic::amdgcn_mfma_i32_32x32x8i8)
+        return runCFGV2B128(F, SE, UI, DT, AA, ST);
   SmallVector<LoadInst *, 24> Producers;
   SmallVector<std::string, 8> MatcherReasons;
   const bool Matched =

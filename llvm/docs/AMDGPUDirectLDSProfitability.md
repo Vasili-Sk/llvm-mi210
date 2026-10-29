@@ -353,3 +353,43 @@ Only exact proved producer stores, already validated simple AS1 producer reads,
 and genuinely side-effect-free non-ordering computation are permitted.
 Extra fences, unknown calls, convergent/synchronizing intrinsics, and other
 unclassified memory effects reject before any IR or module mutation.
+
+## Finite CK b128/MFMA pair bridge
+
+The explicit two-option experiment can also accept one fixed real-CK-derived
+M256/N128/K256 region. Four K64 publications each have six x4 producers.
+The classic destination uses the CK layer-2 XOR descriptor, not the V03 layout.
+Each stage has twelve b128 vectors and sixty-four 32x32x8 signed INT8 MFMA calls.
+The complete coupled K-fragment pair is the unit of consumer reconstruction.
+One original vector cannot map to one contiguous native direct-layout read.
+
+For row R and producer K16 block H, the classic byte offset is
+`128*(R/2) + 16*((2*H + R%2) XOR ((R/2)%8))`.
+A producer has `R=4*(tid/4)+q`; B has `R=2*(tid/4)+q` and base 16384.
+The original producer payload is one contiguous 16-byte vector.
+The planner enumerates all producers and all reader words for all 256 threads.
+The 6144 physical words have no hole or duplicate writer. Each has two logical
+consumer uses. Every source retains the shared address, AA motion, provenance,
+publication-window, fence, lifetime, target, and resource contracts.
+
+Two K-fragment vectors use source producer K0 values {0,1} or {2,3}.
+Four distinct aligned b128 planes reconstruct both vectors together.
+AMDGPUDirectLDSLayout proves the exact source lane and payload word for each use.
+Every plane supplies two useful words. Two additional words per lane are unused
+transport payload. No wholly dead read, same-thread reread, cross-lane exchange,
+extra tile, or independent hardware repair is part of this behavior.
+Incomplete pairs, ambiguous identities, wrong word coverage, and unproved
+footprints reject before mutation. The pass creates every call and remap before
+it removes any old memory event.
+
+Physical reads rise from 12 to 24 b128 operations per lane and stage.
+Physical LDS read bytes rise from 49152 to 98304 per workgroup and stage.
+There are 48 additional b128 operations per complete finite region.
+Address arithmetic, dynamic local vector selection, waits, register pressure,
+and first-read hazards also need actual machine checks.
+These costs are not zero. Generic profitability remains unknown.
+Normal automatic selection remains fail-closed.
+
+The accepted numeric interface exposes raw int32 accumulators and all logical
+MFMA input words. Host scale-1 rounding checks reproduce int32-to-fp32 followed
+by finite BF16 RNE. This does not certify a device BF16 epilogue or real CK load.
