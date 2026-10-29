@@ -210,4 +210,4 @@ result = run([opt, '-mcpu=gfx90a', '-passes=amdgpu-cfg-v2-publication',
 p = report(result.stderr)
 assert p['status'] == 'rejected' and p['planned_count'] == 0, p
 assert p['reason'] in ('unavailable-readonly-noalias-provenance', 'unproved-fence-source-invariance'), p
-print('PASS already-lowered provenance rejected', flush=True)
+check('already-lowered', entry.read_text(), 'unavailable-readonly-noalias-provenance', 0)
