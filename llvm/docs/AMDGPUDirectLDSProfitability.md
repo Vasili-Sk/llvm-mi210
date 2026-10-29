@@ -343,3 +343,13 @@ Late m0 setup, VMEM completion, DS completion, and useful first-read protection
 remain required. Candidate machine facts do not fill generic cost bounds.
 The maintained experiment refuses GPU launch on unsupported read geometry,
 missing waits, missing m0 hazard gaps, spills, private memory, or invalid resources.
+
+The shared legality builder also checks each complete publication window, from
+its first old producer store up to its publish release fence. This is separate
+from the global-read motion interval. All direct LDS writes move to that first
+store point. An observer later in the final publication window must therefore
+not be missed merely because no delayed global read crosses it.
+Only exact proved producer stores, already validated simple AS1 producer reads,
+and genuinely side-effect-free non-ordering computation are permitted.
+Extra fences, unknown calls, convergent/synchronizing intrinsics, and other
+unclassified memory effects reject before any IR or module mutation.

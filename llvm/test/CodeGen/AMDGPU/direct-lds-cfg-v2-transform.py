@@ -52,7 +52,7 @@ def selection(stderr):
     return json.loads(lines[0].split(' ', 1)[1])
 
 
-def check(name, text, accepted=True, cpu='gfx90a'):
+def check(name, text, accepted=True, cpu='gfx90a', publication_reason=None):
     inp = pathlib.Path(stem + '.' + name + '.ll')
     inp.write_text(text)
     for pm in ('0', '1'):
@@ -71,6 +71,10 @@ def check(name, text, accepted=True, cpu='gfx90a'):
                     result_plan = selection(result.stderr)
                     assert result_plan['experimental_selected'] == result_plan['ir_changed'] == accepted, (name, result_plan)
                     assert not result_plan['automatic_eligible']
+                    if publication_reason:
+                        proof = json.loads(next(line.split(' ', 1)[1] for line in result.stderr.splitlines()
+                            if line.startswith('AMDGPU-DIRECT-LDS-CFG-V2-PUBLICATION ')))
+                        assert proof['matcher_matched'] and proof['reason'] == publication_reason, (name, proof)
             assert objects[0] == objects[1] == objects[2], name + ': ordinary policy changed code'
             assert (objects[0] != objects[3]) == accepted, name + ': transaction object decision'
         # Compare complete pre-argument-lowering modules, including declarations.
@@ -120,6 +124,21 @@ alias_write = base.replace('readonly ', '')
 load = next(re.finditer(r'^  %[^ ]+ = load <4 x i32>[^\n]+', alias_write, re.M))[0]
 alias_write = alias_write.replace(load, load + '\n  store i32 123, ptr addrspace(1) %a.coerce, align 4')
 check('source-motion-write', alias_write, False)
+# The final publication window is outside every old load-to-insertion interval.
+# Its observer/order effects must still reject before any module mutation.
+stage3_load = next(m[0] for m in re.finditer(r'^  %[^ ]+ = load <4 x i32>[^\n]+', base, re.M)
+                   if '%exp18.ptr,' in m[0]).split(' =')[0].strip()
+stage3_extract = re.search(r'^  (%[-\w.]+) = extractelement <4 x i32> ' +
+                          re.escape(stage3_load) + r', i64 0$', base, re.M)[1]
+last_store = re.search(r'^  store i32 ' + re.escape(stage3_extract) +
+                       r', ptr addrspace\(3\) [^\n]+', base, re.M)[0]
+observer = base.replace(last_store, last_store + '\n  call void @publication_observer()', 1)
+observer += '\ndeclare void @publication_observer() convergent\n'
+check('last-publication-observer', observer, False,
+      publication_reason='publication-window-call-or-order-effect')
+ordering = base.replace(last_store, last_store + '\n  fence syncscope("workgroup") release', 1)
+check('last-publication-extra-order', ordering, False,
+      publication_reason='publication-window-call-or-order-effect')
 check('wrong-target', base.replace('"target-cpu"="gfx90a"', '"target-cpu"="gfx942"'), False, 'gfx942')
 # A proved common uniform block term can be different for A and B. It must
 # cancel exactly within the same original argument, never across A/B roots.

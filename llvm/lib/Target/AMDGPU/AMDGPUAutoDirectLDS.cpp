@@ -1320,6 +1320,39 @@ buildCFGV2PublicationPlan(Function &F, ArrayRef<LoadInst *> Loads,
     Plan.Producers.push_back(P);
   }
   FailedProducer = UINT_MAX;
+  for (unsigned S = 0; S != Plan.Stages.size(); ++S) {
+    // All six direct writes move to the first old store, not merely the
+    // corresponding global reads. Nothing in this complete publication window
+    // may observe a partially published tile or introduce an ordering boundary.
+    // Permitted producer reads have already passed every motion/address proof.
+    for (Instruction *I = Stores[S * 24]; I != Plan.Stages[S].PublishRelease;
+         I = I->getNextNode()) {
+      if (auto *Store = dyn_cast<StoreInst>(I)) {
+        if (Store->isSimple() &&
+            is_contained(ArrayRef(Stores).slice(S * 24, 24), Store))
+          continue;
+        return Reject("publication-window-memory-effect");
+      }
+      if (auto *Load = dyn_cast<LoadInst>(I)) {
+        if (Load->isSimple() && Load->getPointerAddressSpace() == 1 &&
+            is_contained(Loads, Load))
+          continue;
+        return Reject("publication-window-memory-effect");
+      }
+      if (isa<DbgInfoIntrinsic>(I))
+        continue;
+      if (auto *Call = dyn_cast<CallBase>(I)) {
+        if (isa<IntrinsicInst>(Call) && !Call->isConvergent() &&
+            Call->hasFnAttr(Attribute::Speculatable) &&
+            !Call->mayHaveSideEffects() && !Call->mayReadOrWriteMemory())
+          continue;
+        return Reject("publication-window-call-or-order-effect");
+      }
+      if (isa<FenceInst>(I) || I->mayHaveSideEffects() ||
+          I->mayReadOrWriteMemory())
+        return Reject("publication-window-call-or-order-effect");
+    }
+  }
   return Plan;
 }
 
