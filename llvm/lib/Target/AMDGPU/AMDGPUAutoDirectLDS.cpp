@@ -78,9 +78,12 @@ private:
 };
 
 class AMDGPUCFGV2PublicationLegacy : public FunctionPass {
+  const AMDGPUTargetMachine &TM;
+
 public:
   static char ID;
-  AMDGPUCFGV2PublicationLegacy() : FunctionPass(ID) {}
+  explicit AMDGPUCFGV2PublicationLegacy(const AMDGPUTargetMachine &TM)
+      : FunctionPass(ID), TM(TM) {}
   bool runOnFunction(Function &F) override;
   void getAnalysisUsage(AnalysisUsage &AU) const override {
     AU.addRequired<ScalarEvolutionWrapperPass>();
@@ -1299,9 +1302,256 @@ buildCFGV2PublicationPlan(Function &F, ArrayRef<LoadInst *> Loads,
   return Plan;
 }
 
+static bool hasWellFormedWavesPerEUSyntax(const Function &F);
+
+struct CFGV2ResourceDecision {
+  StringRef Reason = "publication-plan-unavailable";
+  bool Accepted = false;
+  DirectLDSRequestedOccupancyFacts Facts;
+  uint64_t LDSBytes = 0;
+  unsigned WorkgroupMin = 0, WorkgroupMax = 0, WavesPerWorkgroup = 0;
+  unsigned WorkgroupCap = 0;
+  std::optional<uint64_t> NonRegisterMin, RegisterBudgetMin;
+};
+
+static CFGV2ResourceDecision checkCFGV2Resources(Function &F,
+                                                 const GCNSubtarget &ST) {
+  CFGV2ResourceDecision R;
+  auto Reject = [&](StringRef Reason) {
+    R.Reason = Reason;
+    return R;
+  };
+  if (ST.getCPU() != "gfx90a" || ST.getWavefrontSize() != 64)
+    return Reject("unsupported-resource-subtarget");
+  Attribute Waves = F.getFnAttribute("amdgpu-waves-per-eu");
+  if (!Waves.isStringAttribute())
+    return Reject("missing-requested-occupancy");
+  if (!hasWellFormedWavesPerEUSyntax(F))
+    return Reject("malformed-requested-occupancy");
+  auto Requested =
+      AMDGPU::getIntegerPairAttribute(F, "amdgpu-waves-per-eu", {0, 0}, false);
+  if (!Requested.first || Requested.first != Requested.second)
+    return Reject("unequal-requested-occupancy");
+  if (Requested.first > ST.getMaxWavesPerEU())
+    return Reject("impossible-requested-occupancy");
+  auto Group = ST.getFlatWorkGroupSizes(F);
+  R.WorkgroupMin = Group.first;
+  R.WorkgroupMax = Group.second;
+  if (!Group.first || Group.second != 256)
+    return Reject("unsupported-resource-workgroup");
+  R.WavesPerWorkgroup = divideCeil(Group.second, ST.getWavefrontSize());
+  R.WorkgroupCap = ST.getMaxWorkGroupsPerCU(Group.second);
+  SmallPtrSet<GlobalVariable *, 4> Seen;
+  for (Instruction &I : instructions(F))
+    for (Value *Op : I.operands())
+      if (Op->getType()->isPointerTy())
+        if (auto *GV = dyn_cast<GlobalVariable>(getUnderlyingObject(Op)))
+          if (GV->getAddressSpace() == 3 && Seen.insert(GV).second) {
+            TypeSize Size =
+                F.getDataLayout().getTypeAllocSize(GV->getValueType());
+            uint64_t Alignment = GV->getAlign().valueOrOne().value();
+            if (Size.isScalable() || R.LDSBytes > UINT32_MAX ||
+                Alignment > UINT32_MAX || Size.getFixedValue() > UINT32_MAX)
+              return Reject("unknown-or-overflowing-static-lds");
+            R.LDSBytes = alignTo(R.LDSBytes, Alignment) + Size.getFixedValue();
+          }
+  // The explicit minimum is also consumed by register-budget helpers. Preserve
+  // its actual meaning; do not substitute the known tile size into the IR.
+  if (F.hasFnAttribute("amdgpu-lds-size")) {
+    auto Text = F.getFnAttribute("amdgpu-lds-size").getValueAsString();
+    auto [First, Second] = Text.split(',');
+    unsigned Min, Max = UINT32_MAX;
+    if (First.trim().getAsInteger(0, Min) ||
+        (!Second.empty() && Second.trim().getAsInteger(0, Max)) || Min > Max)
+      return Reject("malformed-lds-contract");
+    auto Bounds = AMDGPU::getIntegerPairAttribute(F, "amdgpu-lds-size",
+                                                  {0, UINT32_MAX}, true);
+    if (R.LDSBytes > Bounds.second)
+      return Reject("static-lds-exceeds-contract");
+    R.LDSBytes = std::max(R.LDSBytes, uint64_t(Bounds.first));
+  }
+  if (R.LDSBytes > ST.getLocalMemorySize())
+    return Reject("excessive-static-lds");
+  auto NonRegister = ST.getOccupancyWithWorkGroupSizes(R.LDSBytes, Group);
+  auto Effective = ST.getEffectiveWavesPerEU(Requested, Group, R.LDSBytes);
+  R.Facts.ArchitecturalMaxWaves = ST.getMaxWavesPerEU();
+  R.Facts.RequestedWaves = Requested.first;
+  R.Facts.EffectiveWaves = Effective.first;
+  R.Facts.NonRegisterMaxWaves = NonRegister.second;
+  R.NonRegisterMin = NonRegister.first;
+  if (Effective != Requested)
+    return Reject("clamped-requested-occupancy");
+  if (Requested != std::pair(2U, 2U))
+    return Reject("unsupported-requested-occupancy");
+  if (F.hasFnAttribute("amdgpu-agpr-alloc")) {
+    auto [First, Second] =
+        F.getFnAttribute("amdgpu-agpr-alloc").getValueAsString().split(',');
+    unsigned Min, Max = UINT_MAX;
+    if (First.trim().getAsInteger(0, Min) ||
+        (!Second.empty() && Second.trim().getAsInteger(0, Max)))
+      return Reject("invalid-agpr-contract");
+    auto AGPR = AMDGPU::getIntegerPairAttribute(F, "amdgpu-agpr-alloc",
+                                                {UINT_MAX, UINT_MAX}, true);
+    if (AGPR.first != 0 || (AGPR.second != 0 && AGPR.second != UINT_MAX))
+      return Reject("unsupported-agpr-contract");
+  }
+  // Reject invalid explicit register requests instead of accepting the target
+  // helper's ignored/clamped fallback as if it enforced the user's request.
+  unsigned Dynamic = AMDGPU::getDynamicVGPRBlockSize(F);
+  for (StringRef Name : {"amdgpu-num-vgpr", "amdgpu-num-sgpr"}) {
+    if (!F.hasFnAttribute(Name))
+      continue;
+    unsigned N;
+    if (F.getFnAttribute(Name).getValueAsString().getAsInteger(0, N) || !N)
+      return Reject("invalid-register-budget");
+    if (Name == "amdgpu-num-vgpr") {
+      unsigned Max = ST.getMaxNumVGPRs(Requested.first, Dynamic);
+      uint64_t Expected = N == Max ? N : uint64_t(N) * 2;
+      if (Expected > Max ||
+          Expected < ST.getMinNumVGPRs(Requested.second, Dynamic))
+        return Reject("clamped-register-budget");
+    } else if (N > ST.getMaxNumSGPRs(Requested.first, false) ||
+               N < ST.getMinNumSGPRs(Requested.second) ||
+               N <= ST.getReservedNumSGPRs(F)) {
+      return Reject("clamped-register-budget");
+    }
+  }
+  unsigned VectorBudget = ST.getMaxNumVGPRs(F);
+  unsigned SGPRBudget = ST.getMaxNumSGPRs(F);
+  auto Partition = ST.getMaxNumVectorRegs(F);
+  auto RegisterOccupancy =
+      ST.computeOccupancy(F, R.LDSBytes, SGPRBudget, VectorBudget);
+  R.Facts.RegisterBudgetMaxWaves = RegisterOccupancy.second;
+  R.RegisterBudgetMin = RegisterOccupancy.first;
+  R.Facts.SGPRBudget = SGPRBudget;
+  R.Facts.VectorBudget = VectorBudget;
+  R.Facts.VGPRBudget = Partition.first;
+  R.Facts.AGPRBudget = Partition.second;
+  auto Result = evaluateDirectLDSRequestedOccupancy(R.Facts);
+  if (Result != DirectLDSResourceReason::Enforced)
+    return Reject(getDirectLDSResourceReasonName(Result));
+  R.Accepted = true;
+  R.Reason = "enforced-requested-allocation-target";
+  return R;
+}
+
+static void reportCFGV2ResourceCost(Function &F,
+                                    const CFGV2PublicationPlan *Plan,
+                                    const GCNSubtarget &ST) {
+  const CFGV2ResourceDecision Resource =
+      Plan ? checkCFGV2Resources(F, ST) : CFGV2ResourceDecision();
+  DirectLDSRegionCostFacts Facts;
+  uint64_t PayloadPeak = 0;
+  if (Plan) {
+    auto Set = [&](DirectLDSRegionCostTerm T, uint64_t N) {
+      Facts.Instructions[unsigned(T)] = N;
+    };
+    uint64_t Bytes = Plan->Producers.size() * 16ULL;
+    // Each gfx90a memory instruction can transfer at most 16 bytes per lane.
+    // This credits a semantics-only lower bound, not 96 IR stores or an
+    // observed classic pairing count. No address/wait elimination is credited.
+    Set(DirectLDSRegionCostTerm::RemovedGlobalLoads, divideCeil(Bytes, 16ULL));
+    Set(DirectLDSRegionCostTerm::RemovedDSWrites, divideCeil(Bytes, 16ULL));
+    Set(DirectLDSRegionCostTerm::RemovedAddress, 0);
+    Set(DirectLDSRegionCostTerm::RemovedWaits, 0);
+    Set(DirectLDSRegionCostTerm::RemovedOther, 0);
+    Set(DirectLDSRegionCostTerm::AddedDirectLoads, Plan->Producers.size());
+    // SILowerDirectLDS emits at most one s_mov_b32 per direct pseudo. This
+    // excludes LDS-base materialization and hazard repairs, which stay unknown.
+    Set(DirectLDSRegionCostTerm::AddedM0, Plan->Producers.size());
+    for (unsigned Event = 0; Event != F.getInstructionCount(); ++Event) {
+      uint64_t Live = 0;
+      for (const auto &P : Plan->Producers)
+        for (StoreInst *Store : P.Stores)
+          Live += Plan->Ordinal.lookup(P.Load) <= Event &&
+                  Event <= Plan->Ordinal.lookup(Store);
+      PayloadPeak = std::max(PayloadPeak, Live);
+    }
+  }
+  const auto Cost = evaluateDirectLDSRegionCost(Facts);
+  errs() << "AMDGPU-DIRECT-LDS-CFG-V2-RESOURCE-COST {\"function\":\""
+         << F.getName()
+         << "\",\"proof_stage\":\"before-kernel-argument-lowering\","
+         << "\"publication_legal\":" << (Plan ? "true" : "false")
+         << ",\"resource_status\":\""
+         << (Resource.Accepted ? "accepted" : "rejected")
+         << "\",\"resource_reason\":\"" << Resource.Reason
+         << "\",\"resource_kind\":\"requested-pre-ra-allocation-target\","
+            "\"final_allocation\":\"unproved\",\"spill_freedom\":\"unproved\","
+            "\"actual_residency\":\"unproved\",\"subtarget_cpu\":\""
+         << ST.getCPU() << "\",\"wave_size\":" << ST.getWavefrontSize()
+         << ",\"resource_facts\":{";
+  auto Fact = [&](StringRef Name, std::optional<uint64_t> N,
+                  bool Comma = true) {
+    if (Comma)
+      errs() << ',';
+    errs() << '\"' << Name << "\":";
+    if (N)
+      errs() << *N;
+    else
+      errs() << "null";
+  };
+  Fact("architectural_max_waves", Resource.Facts.ArchitecturalMaxWaves, false);
+  Fact("requested_waves", Resource.Facts.RequestedWaves);
+  Fact("effective_waves", Resource.Facts.EffectiveWaves);
+  Fact("nonregister_min_waves", Resource.NonRegisterMin);
+  Fact("nonregister_max_waves", Resource.Facts.NonRegisterMaxWaves);
+  Fact("register_budget_min_waves", Resource.RegisterBudgetMin);
+  Fact("register_budget_max_waves", Resource.Facts.RegisterBudgetMaxWaves);
+  Fact("sgpr_budget", Resource.Facts.SGPRBudget);
+  Fact("unified_vector_budget", Resource.Facts.VectorBudget);
+  Fact("conditional_vgpr_partition", Resource.Facts.VGPRBudget);
+  Fact("conditional_agpr_partition", Resource.Facts.AGPRBudget);
+  Fact("static_lds_bytes",
+       Plan ? std::optional(Resource.LDSBytes) : std::nullopt);
+  Fact("workgroup_min", Resource.WorkgroupMin);
+  Fact("workgroup_max", Resource.WorkgroupMax);
+  Fact("waves_per_max_workgroup", Resource.WavesPerWorkgroup);
+  Fact("canonical_workgroup_cap", Resource.WorkgroupCap);
+  errs() << "},\"cost_status\":\"" << (Plan ? "unknown" : "unavailable")
+         << "\",\"cost_reason\":\""
+         << (Plan ? getDirectLDSProfitReasonName(Cost.Reason)
+                  : "publication-plan-unavailable")
+         << "\",\"cost_units\":\"whole-finite-region-instructions-per-wave\","
+            "\"instruction_bounds\":{";
+  for (unsigned I = 0; I != DirectLDSRegionCostTermCount; ++I)
+    Fact(getDirectLDSRegionCostTermName(DirectLDSRegionCostTerm(I)),
+         Facts.Instructions[I], I != 0);
+  errs() << "},\"missing_cost_facts\":[";
+  bool Comma = false;
+  for (unsigned I = 0; I != DirectLDSRegionCostTermCount; ++I)
+    if (!Facts.Instructions[I]) {
+      if (Comma)
+        errs() << ',';
+      Comma = true;
+      errs() << '\"'
+             << getDirectLDSRegionCostTermName(DirectLDSRegionCostTerm(I))
+             << '\"';
+    }
+  errs() << "],\"known_removed_lower_bound\":";
+  if (Plan)
+    errs() << Plan->Producers.size() * 2;
+  else
+    errs() << "null";
+  errs() << ",\"known_added_upper_subtotal\":";
+  if (Plan)
+    errs() << Plan->Producers.size() * 2;
+  else
+    errs() << "null";
+  errs() << ",\"saving_lower_bound\":null,"
+            "\"prefetch_performance\":\"unpriced\",\"payload_peak_ir_dwords\":";
+  if (Plan)
+    errs() << PayloadPeak;
+  else
+    errs() << "null";
+  errs() << ",\"payload_peak_is_ra_saving\":false,\"automatic_eligible\":false,"
+            "\"transform_ready\":false,\"ir_changed\":false}\n";
+}
+
 static void reportCFGV2Publication(Function &F, ScalarEvolution &SE,
                                    UniformityInfo &UI, DominatorTree &DT,
-                                   PostDominatorTree &PDT, AAResults &AA) {
+                                   PostDominatorTree &PDT, AAResults &AA,
+                                   const GCNSubtarget &ST) {
   SmallVector<LoadInst *, 24> Producers;
   SmallVector<std::string, 8> MatcherReasons;
   const bool Matched =
@@ -1389,6 +1639,7 @@ static void reportCFGV2Publication(Function &F, ScalarEvolution &SE,
     }
   }
   errs() << "]}\n";
+  reportCFGV2ResourceCost(F, Plan ? &*Plan : nullptr, ST);
 }
 
 static bool isAllowedCall(const CallBase &CB) {
@@ -1830,8 +2081,9 @@ INITIALIZE_PASS_END(AMDGPUCFGV2PublicationLegacy, "amdgpu-cfg-v2-publication",
 
 bool llvm::isAMDGPUCFGV2PublicationEnabled() { return DirectLDSCFGV2Atomic; }
 
-FunctionPass *llvm::createAMDGPUCFGV2PublicationLegacyPass() {
-  return new AMDGPUCFGV2PublicationLegacy();
+FunctionPass *
+llvm::createAMDGPUCFGV2PublicationLegacyPass(const AMDGPUTargetMachine &TM) {
+  return new AMDGPUCFGV2PublicationLegacy(TM);
 }
 
 bool AMDGPUCFGV2PublicationLegacy::runOnFunction(Function &F) {
@@ -1841,7 +2093,8 @@ bool AMDGPUCFGV2PublicationLegacy::runOnFunction(Function &F) {
     reportCFGV2Publication(
         F, getAnalysis<ScalarEvolutionWrapperPass>().getSE(),
         getAnalysis<UniformityInfoWrapperPass>().getUniformityInfo(), DT, PDT,
-        getAnalysis<AAResultsWrapperPass>().getAAResults());
+        getAnalysis<AAResultsWrapperPass>().getAAResults(),
+        *static_cast<const GCNSubtarget *>(TM.getSubtargetImpl(F)));
   }
   return false;
 }
@@ -1849,11 +2102,13 @@ bool AMDGPUCFGV2PublicationLegacy::runOnFunction(Function &F) {
 PreservedAnalyses
 AMDGPUCFGV2PublicationPass::run(Function &F, FunctionAnalysisManager &FAM) {
   if (DirectLDSCFGV2Atomic)
-    reportCFGV2Publication(F, FAM.getResult<ScalarEvolutionAnalysis>(F),
-                           FAM.getResult<UniformityInfoAnalysis>(F),
-                           FAM.getResult<DominatorTreeAnalysis>(F),
-                           FAM.getResult<PostDominatorTreeAnalysis>(F),
-                           FAM.getResult<AAManager>(F));
+    reportCFGV2Publication(
+        F, FAM.getResult<ScalarEvolutionAnalysis>(F),
+        FAM.getResult<UniformityInfoAnalysis>(F),
+        FAM.getResult<DominatorTreeAnalysis>(F),
+        FAM.getResult<PostDominatorTreeAnalysis>(F),
+        FAM.getResult<AAManager>(F),
+        *static_cast<const GCNSubtarget *>(TM.getSubtargetImpl(F)));
   return PreservedAnalyses::all();
 }
 

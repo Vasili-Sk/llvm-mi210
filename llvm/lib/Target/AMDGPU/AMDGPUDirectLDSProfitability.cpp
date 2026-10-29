@@ -8,6 +8,8 @@
 
 #include "AMDGPUDirectLDSProfitability.h"
 #include "llvm/Support/ErrorHandling.h"
+#include <cassert>
+#include <iterator>
 #include <limits>
 
 using namespace llvm;
@@ -229,4 +231,85 @@ DirectLDSProfitResult AMDGPU::evaluateDirectLDSProfitability(
   Result.IsProfitable = true;
   Result.Reason = DirectLDSProfitReason::Profitable;
   return Result;
+}
+
+StringRef AMDGPU::getDirectLDSResourceReasonName(DirectLDSResourceReason R) {
+  switch (R) {
+  case DirectLDSResourceReason::Enforced:
+    return "enforced-requested-allocation-target";
+  case DirectLDSResourceReason::MissingFact:
+    return "missing-resource-fact";
+  case DirectLDSResourceReason::Unenforced:
+    return "unenforced-requested-allocation-target";
+  case DirectLDSResourceReason::Overflow:
+    return "resource-arithmetic-overflow";
+  }
+  llvm_unreachable("invalid resource reason");
+}
+
+DirectLDSResourceReason AMDGPU::evaluateDirectLDSRequestedOccupancy(
+    const DirectLDSRequestedOccupancyFacts &F) {
+  if (!F.ArchitecturalMaxWaves || !F.RequestedWaves || !F.EffectiveWaves ||
+      !F.NonRegisterMaxWaves || !F.RegisterBudgetMaxWaves || !F.SGPRBudget ||
+      !F.VGPRBudget || !F.AGPRBudget || !F.VectorBudget)
+    return DirectLDSResourceReason::MissingFact;
+  if (*F.VGPRBudget > std::numeric_limits<uint64_t>::max() - *F.AGPRBudget)
+    return DirectLDSResourceReason::Overflow;
+  if (!*F.RequestedWaves || *F.RequestedWaves > *F.ArchitecturalMaxWaves ||
+      *F.EffectiveWaves != *F.RequestedWaves ||
+      *F.NonRegisterMaxWaves < *F.RequestedWaves ||
+      *F.NonRegisterMaxWaves > *F.ArchitecturalMaxWaves ||
+      *F.RegisterBudgetMaxWaves < *F.RequestedWaves ||
+      *F.RegisterBudgetMaxWaves > *F.ArchitecturalMaxWaves ||
+      *F.SGPRBudget > UINT32_MAX || *F.VectorBudget > UINT32_MAX ||
+      !*F.SGPRBudget || !*F.VGPRBudget ||
+      *F.VGPRBudget + *F.AGPRBudget > *F.VectorBudget)
+    return DirectLDSResourceReason::Unenforced;
+  return DirectLDSResourceReason::Enforced;
+}
+
+StringRef AMDGPU::getDirectLDSRegionCostTermName(DirectLDSRegionCostTerm Term) {
+  static constexpr StringLiteral Names[] = {"removed-global-loads",
+                                            "removed-ds-writes",
+                                            "removed-address",
+                                            "removed-waits",
+                                            "removed-other",
+                                            "added-direct-loads",
+                                            "added-scalar-base-address",
+                                            "added-residual-address",
+                                            "added-lds-base-address",
+                                            "added-m0",
+                                            "added-waits",
+                                            "added-hazard-repairs",
+                                            "added-other",
+                                            "one-time-setup"};
+  static_assert(std::size(Names) == DirectLDSRegionCostTermCount);
+  assert(unsigned(Term) < std::size(Names));
+  return Names[unsigned(Term)];
+}
+
+DirectLDSRegionCostResult
+AMDGPU::evaluateDirectLDSRegionCost(const DirectLDSRegionCostFacts &F) {
+  DirectLDSRegionCostResult R;
+  for (const auto &Term : F.Instructions)
+    if (!Term)
+      return R;
+  for (unsigned I = 0; I != DirectLDSRegionCostTermCount; ++I) {
+    uint64_t &Sum = I < unsigned(DirectLDSRegionCostTerm::AddedDirectLoads)
+                        ? R.RemovedLowerBound
+                        : R.AddedUpperBound;
+    if (*F.Instructions[I] > std::numeric_limits<uint64_t>::max() - Sum) {
+      R.Reason = DirectLDSProfitReason::Overflow;
+      return R;
+    }
+    Sum += *F.Instructions[I];
+  }
+  if (R.RemovedLowerBound <= R.AddedUpperBound) {
+    R.Reason = DirectLDSProfitReason::NotProfitable;
+    return R;
+  }
+  R.SavingLowerBound = R.RemovedLowerBound - R.AddedUpperBound;
+  R.IsBeneficial = true;
+  R.Reason = DirectLDSProfitReason::Profitable;
+  return R;
 }

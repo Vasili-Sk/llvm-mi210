@@ -1695,7 +1695,7 @@ void AMDGPUPassConfig::addCodeGenPrepare() {
   // The experimental proof uses the original readonly/noalias argument
   // contract. Kernel-argument lowering intentionally remains unchanged.
   if (TM->getTargetTriple().isAMDGCN() && isAMDGPUCFGV2PublicationEnabled())
-    addPass(createAMDGPUCFGV2PublicationLegacyPass());
+    addPass(createAMDGPUCFGV2PublicationLegacyPass(getTM<GCNTargetMachine>()));
 
   if (TM->getTargetTriple().isAMDGCN() && EnableLowerKernelArguments)
     addPass(createAMDGPULowerKernelArgumentsPass());
@@ -2481,7 +2481,7 @@ void AMDGPUCodeGenPassBuilder::addCodeGenPrepare(PassManagerWrapper &PMW) {
   }
 
   if (isAMDGPUCFGV2PublicationEnabled())
-    addFunctionPass(AMDGPUCFGV2PublicationPass(), PMW);
+    addFunctionPass(AMDGPUCFGV2PublicationPass(getTM()), PMW);
 
   if (EnableLowerKernelArguments)
     addFunctionPass(AMDGPULowerKernelArgumentsPass(TM), PMW);

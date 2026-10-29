@@ -11,6 +11,7 @@
 
 #include "AMDGPUDirectLDSLayout.h"
 #include "llvm/ADT/StringRef.h"
+#include <array>
 #include <cstdint>
 #include <optional>
 
@@ -109,6 +110,71 @@ struct DirectLDSProfitResult {
   uint64_t DirectDynamicInstructions = 0;
   uint64_t InstructionSaving = 0;
 };
+
+/// This is a requested pre-RA allocation target, not architectural maximum
+/// occupancy and not a prediction of final allocation, spills, or residency.
+/// The caller obtains these facts from the function's actual subtarget.
+struct DirectLDSRequestedOccupancyFacts {
+  std::optional<uint64_t> ArchitecturalMaxWaves;
+  std::optional<uint64_t> RequestedWaves;
+  std::optional<uint64_t> EffectiveWaves;
+  std::optional<uint64_t> NonRegisterMaxWaves;
+  std::optional<uint64_t> RegisterBudgetMaxWaves;
+  std::optional<uint64_t> SGPRBudget;
+  std::optional<uint64_t> VGPRBudget;
+  std::optional<uint64_t> AGPRBudget;
+  std::optional<uint64_t> VectorBudget;
+};
+
+enum class DirectLDSResourceReason {
+  Enforced,
+  MissingFact,
+  Unenforced,
+  Overflow
+};
+StringRef getDirectLDSResourceReasonName(DirectLDSResourceReason Reason);
+DirectLDSResourceReason evaluateDirectLDSRequestedOccupancy(
+    const DirectLDSRequestedOccupancyFacts &Facts);
+
+/// Whole finite-region executed instruction bounds, per wave. Removed terms
+/// are lower-bound credits. Added terms and setup are upper-bound charges.
+/// Missing bounds remain unknown. Zero credit is not a claim of zero work.
+enum class DirectLDSRegionCostTerm {
+  RemovedGlobalLoads,
+  RemovedDSWrites,
+  RemovedAddress,
+  RemovedWaits,
+  RemovedOther,
+  AddedDirectLoads,
+  AddedScalarBaseAddress,
+  AddedResidualAddress,
+  AddedLDSBaseAddress,
+  AddedM0,
+  AddedWaits,
+  AddedHazardRepairs,
+  AddedOther,
+  OneTimeSetup,
+  Count
+};
+
+constexpr unsigned DirectLDSRegionCostTermCount =
+    unsigned(DirectLDSRegionCostTerm::Count);
+struct DirectLDSRegionCostFacts {
+  std::array<std::optional<uint64_t>, DirectLDSRegionCostTermCount>
+      Instructions;
+};
+
+struct DirectLDSRegionCostResult {
+  DirectLDSProfitReason Reason = DirectLDSProfitReason::UnknownFact;
+  bool IsBeneficial = false;
+  uint64_t RemovedLowerBound = 0;
+  uint64_t AddedUpperBound = 0;
+  uint64_t SavingLowerBound = 0;
+};
+
+StringRef getDirectLDSRegionCostTermName(DirectLDSRegionCostTerm Term);
+DirectLDSRegionCostResult
+evaluateDirectLDSRegionCost(const DirectLDSRegionCostFacts &Facts);
 
 /// Evaluate a complete staged-to-direct candidate. This function calls the
 /// layout matcher. It does not reproduce placement rules. It supports exact

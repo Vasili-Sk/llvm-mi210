@@ -420,4 +420,124 @@ TEST(DirectLDSProfitabilityTest, RequiresEnforcedPreRAResourceProof) {
             DirectLDSProfitReason::UnenforcedOccupancyProof);
 }
 
+static DirectLDSRequestedOccupancyFacts requestedFacts() {
+  DirectLDSRequestedOccupancyFacts F;
+  F.ArchitecturalMaxWaves = 8;
+  F.RequestedWaves = 2;
+  F.EffectiveWaves = 2;
+  F.NonRegisterMaxWaves = 2;
+  F.RegisterBudgetMaxWaves = 2;
+  F.SGPRBudget = 102;
+  F.VectorBudget = 256;
+  F.VGPRBudget = 256;
+  F.AGPRBudget = 0;
+  return F;
+}
+
+TEST(DirectLDSProfitabilityTest, ExplicitRequestedTargetIsNotArchitecturalMax) {
+  auto F = requestedFacts();
+  EXPECT_EQ(evaluateDirectLDSRequestedOccupancy(F),
+            DirectLDSResourceReason::Enforced);
+  EXPECT_EQ(*F.ArchitecturalMaxWaves, 8u);
+  EXPECT_EQ(*F.RequestedWaves, 2u);
+  F.EffectiveWaves = 1;
+  EXPECT_EQ(evaluateDirectLDSRequestedOccupancy(F),
+            DirectLDSResourceReason::Unenforced);
+  F = requestedFacts();
+  F.RequestedWaves = 9;
+  EXPECT_EQ(evaluateDirectLDSRequestedOccupancy(F),
+            DirectLDSResourceReason::Unenforced);
+  F = requestedFacts();
+  F.SGPRBudget = 0;
+  EXPECT_EQ(evaluateDirectLDSRequestedOccupancy(F),
+            DirectLDSResourceReason::Unenforced);
+  F = requestedFacts();
+  F.VGPRBudget = 257;
+  EXPECT_EQ(evaluateDirectLDSRequestedOccupancy(F),
+            DirectLDSResourceReason::Unenforced);
+  F = requestedFacts();
+  F.NonRegisterMaxWaves = 1;
+  EXPECT_EQ(evaluateDirectLDSRequestedOccupancy(F),
+            DirectLDSResourceReason::Unenforced);
+  F = requestedFacts();
+  F.RegisterBudgetMaxWaves = 1;
+  EXPECT_EQ(evaluateDirectLDSRequestedOccupancy(F),
+            DirectLDSResourceReason::Unenforced);
+  F = requestedFacts();
+  F.VGPRBudget = UINT64_MAX;
+  F.AGPRBudget = 1;
+  EXPECT_EQ(evaluateDirectLDSRequestedOccupancy(F),
+            DirectLDSResourceReason::Overflow);
+}
+
+TEST(DirectLDSProfitabilityTest, RequestedTargetRequiresEveryCanonicalFact) {
+  using Member = std::optional<uint64_t> DirectLDSRequestedOccupancyFacts::*;
+  Member Members[] = {&DirectLDSRequestedOccupancyFacts::ArchitecturalMaxWaves,
+                      &DirectLDSRequestedOccupancyFacts::RequestedWaves,
+                      &DirectLDSRequestedOccupancyFacts::EffectiveWaves,
+                      &DirectLDSRequestedOccupancyFacts::NonRegisterMaxWaves,
+                      &DirectLDSRequestedOccupancyFacts::RegisterBudgetMaxWaves,
+                      &DirectLDSRequestedOccupancyFacts::SGPRBudget,
+                      &DirectLDSRequestedOccupancyFacts::VGPRBudget,
+                      &DirectLDSRequestedOccupancyFacts::AGPRBudget,
+                      &DirectLDSRequestedOccupancyFacts::VectorBudget};
+  for (Member M : Members) {
+    auto F = requestedFacts();
+    (F.*M).reset();
+    EXPECT_EQ(evaluateDirectLDSRequestedOccupancy(F),
+              DirectLDSResourceReason::MissingFact);
+  }
+}
+
+static DirectLDSRegionCostFacts regionFacts() {
+  DirectLDSRegionCostFacts F;
+  for (auto &T : F.Instructions)
+    T = 0;
+  F.Instructions[unsigned(DirectLDSRegionCostTerm::RemovedGlobalLoads)] = 24;
+  F.Instructions[unsigned(DirectLDSRegionCostTerm::RemovedDSWrites)] = 48;
+  F.Instructions[unsigned(DirectLDSRegionCostTerm::AddedDirectLoads)] = 24;
+  F.Instructions[unsigned(DirectLDSRegionCostTerm::AddedM0)] = 24;
+  return F;
+}
+
+TEST(DirectLDSProfitabilityTest, RegionCostReconcilesBoundsAndOneTimeSetup) {
+  // Generic supplied facts, NOT a lowering certificate for the extraction.
+  auto F = regionFacts();
+  F.Instructions[unsigned(DirectLDSRegionCostTerm::OneTimeSetup)] = 3;
+  auto R = evaluateDirectLDSRegionCost(F);
+  ASSERT_TRUE(R.IsBeneficial);
+  EXPECT_EQ(R.RemovedLowerBound, 72u);
+  EXPECT_EQ(R.AddedUpperBound, 51u);
+  EXPECT_EQ(R.SavingLowerBound, 21u);
+  F.Instructions[unsigned(DirectLDSRegionCostTerm::OneTimeSetup)] = 24;
+  EXPECT_EQ(evaluateDirectLDSRegionCost(F).Reason,
+            DirectLDSProfitReason::NotProfitable);
+  F.Instructions[unsigned(DirectLDSRegionCostTerm::OneTimeSetup)] = 25;
+  EXPECT_FALSE(evaluateDirectLDSRegionCost(F).IsBeneficial);
+}
+
+TEST(DirectLDSProfitabilityTest, RegionUnknownTermsNeverBecomeZero) {
+  for (unsigned I = 0; I != DirectLDSRegionCostTermCount; ++I) {
+    auto F = regionFacts();
+    F.Instructions[I].reset();
+    auto R = evaluateDirectLDSRegionCost(F);
+    EXPECT_FALSE(R.IsBeneficial);
+    EXPECT_EQ(R.Reason, DirectLDSProfitReason::UnknownFact);
+    EXPECT_FALSE(
+        getDirectLDSRegionCostTermName(DirectLDSRegionCostTerm(I)).empty());
+  }
+}
+
+TEST(DirectLDSProfitabilityTest, RegionArithmeticOverflowRejects) {
+  auto F = regionFacts();
+  F.Instructions[unsigned(DirectLDSRegionCostTerm::RemovedDSWrites)] =
+      UINT64_MAX;
+  EXPECT_EQ(evaluateDirectLDSRegionCost(F).Reason,
+            DirectLDSProfitReason::Overflow);
+  F = regionFacts();
+  F.Instructions[unsigned(DirectLDSRegionCostTerm::OneTimeSetup)] = UINT64_MAX;
+  EXPECT_EQ(evaluateDirectLDSRegionCost(F).Reason,
+            DirectLDSProfitReason::Overflow);
+}
+
 } // namespace

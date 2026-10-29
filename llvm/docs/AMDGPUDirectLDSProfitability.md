@@ -234,3 +234,79 @@ The automatic transform uses a rejection-only syntax screen before it asks the t
 This screen can only return no change.
 It cannot establish a resource fact.
 A well-formed value must still pass the canonical AMDGPU parser and every GCNSubtarget occupancy check.
+
+## Requested allocation targets for complete finite regions
+
+The V02b checkpoint separates resource admission from profitability.
+`evaluateDirectLDSRequestedOccupancy` uses an explicit requested target.
+`ArchitecturalMaxWaves` retains the hardware maximum. It is not the request.
+For the extraction, these values are 8 and 2 waves per EU, respectively.
+The existing `GuaranteedPreRAOccupancy` mode keeps its architectural-maximum
+rule. The existing exact-post-RA mode also remains unchanged.
+
+The caller uses the function's actual GCN subtarget. It checks canonical effective
+occupancy against the exact equal minimum/maximum request. It checks static LDS,
+workgroup and barrier limits, and canonical SGPR/unified-vector allocation budgets.
+It rejects malformed, unsupported, ignored, or clamped contracts.
+VGPR/AGPR partition limits come from `getMaxNumVectorRegs`.
+Their sum must fit the unified vector budget. They are not final allocation counts.
+The combined vector budget, not each bank in isolation, enters the occupancy check.
+
+This is an enforced pre-RA allocation target. It does not prove spill freedom,
+final SGPR/VGPR/AGPR counts, or actual residency for every launch size.
+The extraction permits workgroup sizes 1 through 256. The canonical occupancy
+range can be 1 through 2 even when the accepted register-allocation target is 2.
+Final actual-resource acceptance remains a machine-code gate.
+
+## Conservative whole-region cost checkpoint
+
+`evaluateDirectLDSRegionCost` uses executed instruction bounds per wave for the
+complete finite region. All four stages execute once. Prologue and one-time setup
+belong to this same region. There is no hidden loop-trip multiplier.
+
+```text
+R = sum(removed instruction lower-bound credits)
+A = sum(added instruction upper-bound charges) + one-time setup upper bound
+saving lower bound = R - A
+```
+
+Common unchanged work cancels. A positive decision requires every bound and
+`R > A`. Equality and negative benefit reject. Missing bounds return `unknown-fact`.
+Checked addition rejects overflow. A zero removed-work credit means that the
+comparison takes no credit. It does not claim that no such machine work exists.
+An unknown added charge is never zero.
+
+The actual V02a plan supplies these bounds:
+
+| Term | Bound | Derivation |
+|---|---:|---|
+| Removed global loads | at least 24 | 384 bytes per lane; gfx90a transfers at most 16 bytes per lane per load |
+| Removed DS writes | at least 24 | Same total payload and maximum 16-byte DS write capacity |
+| Removed address, waits, other work | credit 0 | No elimination credit is taken without a machine proof |
+| Added direct x4 loads | at most 24 | One selected 16-byte direct operation for each complete producer |
+| Added `m0` copies | at most 24 | `SILowerDirectLDS` emits at most one `s_mov_b32` per direct pseudo |
+| Added scalar-base address work | unknown | No certified lowering upper bound |
+| Added residual address work | unknown | No certified lowering upper bound |
+| Added LDS-base address work | unknown | Includes the wave-uniform LDS-base computation |
+| Added waits | unknown | Completion obligations are proved, but final wait count is not |
+| Added hazard repairs | unknown | The future machine schedule and repair count are not certified |
+| Added other backend work | unknown | No certified upper bound |
+| One-time setup | unknown | The complete setup bound is not certified |
+
+The known partial equation is `48 - (48 + unknown charges)`.
+The complete saving bound is unknown, not zero and not positive.
+The `m0` bound does not include base materialization or hazard padding.
+The observed classic 48 DS writes do not replace the conservative 24-write credit.
+The model does not count 96 scalar IR stores as 96 machine instructions.
+
+The original exclusive payload intervals have a peak of 48 IR dwords.
+The caller derives that peak from each load-to-store interval. It does not sum
+all 24 payload widths into a 96-register saving. The peak is not a post-RA saving.
+No added-address register pressure or timing benefit is inferred from it.
+The loss of VGPR-prefetch overlap remains an unpriced performance risk.
+
+For the real extraction, resource admission is accepted and cost is unknown.
+Automatic eligibility stays false. Both `transform_ready` and `ir_changed` stay false.
+This is a conservative policy checkpoint, not the original positive-profitability gate.
+Generic positive unit cases test the arithmetic evaluator only. They do not certify
+machine facts for this extraction. No experimental emission or cost override is added.

@@ -128,11 +128,15 @@ ModulePass *createAMDGPURemoveIncompatibleFunctionsPass(const TargetMachine *);
 FunctionPass *createAMDGPUCodeGenPreparePass();
 bool isAMDGPUCFGV2PublicationEnabled();
 void initializeAMDGPUCFGV2PublicationLegacyPass(PassRegistry &);
-FunctionPass *createAMDGPUCFGV2PublicationLegacyPass();
+FunctionPass *
+createAMDGPUCFGV2PublicationLegacyPass(const AMDGPUTargetMachine &);
 
 class AMDGPUCFGV2PublicationPass
     : public OptionalPassInfoMixin<AMDGPUCFGV2PublicationPass> {
+  const AMDGPUTargetMachine &TM;
+
 public:
+  explicit AMDGPUCFGV2PublicationPass(const AMDGPUTargetMachine &TM) : TM(TM) {}
   PreservedAnalyses run(Function &, FunctionAnalysisManager &);
 };
 
