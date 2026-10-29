@@ -2045,8 +2045,9 @@ buildCFGV2B128Plan(Function &F, ScalarEvolution &SE, UniformityInfo &UI,
     if (StageMFMA != 64)
       return Reject("incomplete-b128-mfma-stage");
     // Prove the actual old vector stores form one bijective 24576-byte tile.
-    std::array<int, 6144> Writers;
+    std::array<int, 6144> Writers, NativeWriters;
     Writers.fill(-1);
+    NativeWriters.fill(-1);
     for (unsigned G = 0; G != 6; ++G) {
       auto *Store = Stores[S * 6 + G];
       auto *L = dyn_cast<LoadInst>(Store->getValueOperand());
@@ -2064,6 +2065,11 @@ buildCFGV2B128Plan(Function &F, ScalarEvolution &SE, UniformityInfo &UI,
           if (Cell != -1)
             return Reject("duplicate-b128-producer-word");
           Cell = (G * 256 + T) * 4 + J;
+          uint64_t Native = G * 4096 + (T / 64) * Layout->getFootprintBytes() +
+                            *Layout->getByteOffset(T % 64, J);
+          if (Native >= 24576 || Native % 4 || NativeWriters[Native / 4] != -1)
+            return Reject("duplicate-b128-native-word");
+          NativeWriters[Native / 4] = Cell;
         }
       }
       StringRef R;
@@ -2087,7 +2093,7 @@ buildCFGV2B128Plan(Function &F, ScalarEvolution &SE, UniformityInfo &UI,
       FL = std::min(FL, Plan.Ordinal[L]);
       LL = std::max(LL, Plan.Ordinal[L]);
     }
-    if (is_contained(Writers, -1))
+    if (is_contained(Writers, -1) || is_contained(NativeWriters, -1))
       return Reject("incomplete-b128-producer-coverage");
     Plan.Stages.push_back(
         {Stores[S * 6], PR, PB, PA, CR, CB, CA, FL, LL, FS, LS, FR, LR});
@@ -2118,6 +2124,7 @@ buildCFGV2B128Plan(Function &F, ScalarEvolution &SE, UniformityInfo &UI,
     if (llvm::any_of(Sites, [](auto *R) { return !R; }) ||
         llvm::any_of(Coverage, [](unsigned N) { return N != 2; }))
       return Reject("incomplete-b128-logical-coverage");
+    std::array<SmallVector<uint64_t, 24>, 256> TransportSeen;
     for (unsigned Q = 0; Q != 12; Q += 2) {
       CFGV2B128Pair Pair{
           {Sites[Q], Sites[Q + 1]}, S, Q < 8 ? Q / 2 : (Q - 8) / 2, Q >= 8};
@@ -2138,6 +2145,9 @@ buildCFGV2B128Plan(Function &F, ScalarEvolution &SE, UniformityInfo &UI,
           if (Plane % 16 || Plane + 15 >= 24576 ||
               is_contained(Addresses, Plane))
             return Reject("unproved-b128-transport-footprint");
+          if (is_contained(TransportSeen[T], Plane))
+            return Reject("duplicate-b128-stage-transport");
+          TransportSeen[T].push_back(Plane);
           Addresses.push_back(Plane);
           // Check the exact inverse and arithmetic used by the IR builder,
           // independently against actual writer identities and the layout.
@@ -2154,6 +2164,13 @@ buildCFGV2B128Plan(Function &F, ScalarEvolution &SE, UniformityInfo &UI,
               *Layout->getByteOffset(0, J);
           if (Emitted != Plane || Producer != T0 || (K0 & 2) != (T0 & 3))
             return Reject("unproved-b128-emitted-inverse");
+          // Check all sixteen accessed bytes, including unused transport.
+          for (unsigned U = 0; U != 4; ++U) {
+            unsigned Source = (T0 & ~3u) + U;
+            if (NativeWriters[(Plane + 4 * U) / 4] !=
+                int((G0 * 256 + Source) * 4 + J))
+              return Reject("unproved-b128-unused-transport-footprint");
+          }
           for (unsigned K = 0; K != 2; ++K) {
             unsigned Producer = K ? T1 : T0;
             auto Word =
