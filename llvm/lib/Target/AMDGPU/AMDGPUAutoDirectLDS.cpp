@@ -1581,7 +1581,7 @@ getCFGV2AffineStage(LoadInst &P, LoadInst &Reference, Value *Stride,
                     DominatorTree &DT) {
   Value *Object = getUnderlyingObject(P.getPointerOperand());
   auto *Arg = dyn_cast<Argument>(Object);
-  if (!Arg || !DT.dominates(&Reference, &P) ||
+  if (!Arg || !DT.dominates(Reference.getPointerOperand(), &P) ||
       Object != getUnderlyingObject(Reference.getPointerOperand()) ||
       !Arg->hasNoAliasAttr() || !Arg->onlyReadsMemory() ||
       !Stride->getType()->isIntegerTy(32))
