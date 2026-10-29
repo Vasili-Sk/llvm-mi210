@@ -107,6 +107,7 @@ def check(name, text, reason='', failed=None, matched=True, shift=0):
         assert p['status'] == ('rejected' if reason else 'legal'), (name, p)
         assert p['reason'] == reason and p['failed_producer'] == failed, (name, p)
         assert p['matcher_matched'] == matched, (name, p)
+        assert bool(p['matcher_reasons']) == (not matched), (name, p)
         assert not p['transform_ready'] and not p['ir_changed']
         assert p['resource_acceptance'] == p['cost_acceptance'] == 'pending'
         if reason:
@@ -150,6 +151,11 @@ for i in (0, 12, 23):
                          'ptr addrspace(1) noalias writeonly %extra, i32 noundef %stage_stride_x4)')
     extra = extra.replace(marker, marker + f'\n  store <4 x i32> {value}, ptr addrspace(1) %extra, align 16')
     check('payload-use-' + str(i), extra, 'extra-producer-payload-use', i)
+scalar = base.replace('i32 noundef %stage_stride_x4)',
+                      'ptr addrspace(1) noalias writeonly %extra, i32 noundef %stage_stride_x4)')
+extract = re.search(r'^  %vecext = extractelement[^\n]+', scalar, re.M)[0]
+scalar = scalar.replace(extract, extract + '\n  store i32 %vecext, ptr addrspace(1) %extra, align 4')
+check('scalar-payload-use', scalar, 'extra-producer-payload-use', 0)
 check('missing-readonly', base.replace('readonly ', ''),
       'unavailable-readonly-noalias-provenance', 0)
 check('missing-noalias', base.replace('noalias ', ''),

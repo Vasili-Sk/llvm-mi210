@@ -256,10 +256,11 @@ static LoadInst *getX4Producer(Value *V, unsigned &Payload) {
   return LI;
 }
 
-static bool analyzeCFGV2(Function &F, ScalarEvolution &SE,
-                         UniformityInfo &UI, DominatorTree &DT,
-                         PostDominatorTree &PDT, bool EmitReport,
-                         SmallVectorImpl<LoadInst *> *AtomicProducers = nullptr) {
+static bool
+analyzeCFGV2(Function &F, ScalarEvolution &SE, UniformityInfo &UI,
+             DominatorTree &DT, PostDominatorTree &PDT, bool EmitReport,
+             SmallVectorImpl<LoadInst *> *AtomicProducers = nullptr,
+             SmallVectorImpl<std::string> *RejectionReasons = nullptr) {
   (void)SE;
   const DataLayout &DL = F.getDataLayout();
   StringRef Target = F.getFnAttribute("target-cpu").getValueAsString();
@@ -822,6 +823,8 @@ static bool analyzeCFGV2(Function &F, ScalarEvolution &SE,
   }
   if (Candidate && AtomicProducers)
     AtomicProducers->append(Producers.begin(), Producers.end());
+  if (!Candidate && RejectionReasons)
+    RejectionReasons->append(Reasons.begin(), Reasons.end());
   return Candidate;
 }
 
@@ -1300,7 +1303,9 @@ static void reportCFGV2Publication(Function &F, ScalarEvolution &SE,
                                    UniformityInfo &UI, DominatorTree &DT,
                                    PostDominatorTree &PDT, AAResults &AA) {
   SmallVector<LoadInst *, 24> Producers;
-  const bool Matched = analyzeCFGV2(F, SE, UI, DT, PDT, false, &Producers);
+  SmallVector<std::string, 8> MatcherReasons;
+  const bool Matched =
+      analyzeCFGV2(F, SE, UI, DT, PDT, false, &Producers, &MatcherReasons);
   StringRef Reason = "matcher-rejected";
   unsigned FailedProducer = UINT_MAX;
   const auto Plan = Matched
@@ -1313,7 +1318,13 @@ static void reportCFGV2Publication(Function &F, ScalarEvolution &SE,
          << "\"status\":\"" << (Plan ? "legal" : "rejected")
          << "\",\"reason\":\"" << (Plan ? "" : Reason)
          << "\",\"matcher_matched\":" << (Matched ? "true" : "false")
-         << ",\"failed_producer\":";
+         << ",\"matcher_reasons\":[";
+  for (unsigned I = 0; I != MatcherReasons.size(); ++I) {
+    if (I)
+      errs() << ',';
+    errs() << '\"' << MatcherReasons[I] << '\"';
+  }
+  errs() << "],\"failed_producer\":";
   if (FailedProducer == UINT_MAX)
     errs() << "null";
   else
