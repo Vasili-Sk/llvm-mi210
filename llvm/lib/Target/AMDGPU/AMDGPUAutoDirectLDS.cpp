@@ -58,6 +58,11 @@ static cl::opt<bool> DirectLDSCFGV2Atomic(
     "amdgpu-direct-lds-cfg-v2-atomic", cl::Hidden, cl::init(false),
     cl::desc("Enable experimental atomic cfg_v2 direct LDS lowering"));
 
+static cl::opt<bool> DirectLDSCFGV2AllowUnknownCost(
+    "amdgpu-direct-lds-cfg-v2-allow-unknown-cost", cl::Hidden, cl::init(false),
+    cl::desc("Explicitly experiment with an otherwise legal cfg_v2 plan of "
+             "unknown cost"));
+
 namespace {
 
 class AMDGPUAutoDirectLDSLegacy : public FunctionPass {
@@ -89,7 +94,7 @@ public:
     AU.addRequired<ScalarEvolutionWrapperPass>();
     AU.addRequired<UniformityInfoWrapperPass>();
     AU.addRequired<AAResultsWrapperPass>();
-    AU.setPreservesAll();
+    AU.setPreservesCFG();
   }
 };
 
@@ -258,6 +263,11 @@ static LoadInst *getX4Producer(Value *V, unsigned &Payload) {
   Payload = Index->getZExtValue();
   return LI;
 }
+
+static std::optional<unsigned> getCFGV2AffineStage(LoadInst &, LoadInst &,
+                                                   Value *, ScalarEvolution &,
+                                                   UniformityInfo &,
+                                                   DominatorTree &);
 
 static bool
 analyzeCFGV2(Function &F, ScalarEvolution &SE, UniformityInfo &UI,
@@ -694,17 +704,27 @@ analyzeCFGV2(Function &F, ScalarEvolution &SE, UniformityInfo &UI,
   if (!StageStride)
     QueueOrderProof = false;
   if (QueueOrderProof) {
+    DenseMap<Value *, LoadInst *> References;
     for (LoadInst *P : Producers) {
       Value *Base = getUnderlyingObject(P->getPointerOperand());
+      auto [Ref, Inserted] = References.try_emplace(Base, P);
       auto O0 = evalPointerOffset(P->getPointerOperand(), Base, 0, DL,
                                   StageStride, 0);
       auto O1 = evalPointerOffset(P->getPointerOperand(), Base, 0, DL,
                                   StageStride, 1);
-      if (!O0 || !O1 || *O1 < *O0 || ((*O1 - *O0) % X4Width) != 0) {
+      std::optional<unsigned> AffineStage;
+      if (!O0 || !O1)
+        AffineStage =
+            getCFGV2AffineStage(*P, *Ref->second, StageStride, SE, UI, DT);
+      if ((!O0 || !O1) && !AffineStage) {
         QueueOrderProof = false;
         break;
       }
-      unsigned Stage = (*O1 - *O0) / X4Width;
+      if (O0 && O1 && (*O1 < *O0 || ((*O1 - *O0) % X4Width) != 0)) {
+        QueueOrderProof = false;
+        break;
+      }
+      unsigned Stage = AffineStage ? *AffineStage : (*O1 - *O0) / X4Width;
       if (Stage >= StageCount) {
         QueueOrderProof = false;
         break;
@@ -1094,7 +1114,8 @@ static bool validateCFGV2AtomicPrerequisites(Function &F, ScalarEvolution &SE,
 }
 
 // A plan owns only references to existing IR. The builder validates the whole
-// region before returning it. Its const caller reports it and never applies it.
+// region before returning it. Its const caller reports it before optional
+// transactional application at the same proof point.
 struct CFGV2PublicationProducer {
   LoadInst *Load;
   CFGV2AddressProof Address;
@@ -1435,9 +1456,9 @@ static CFGV2ResourceDecision checkCFGV2Resources(Function &F,
   return R;
 }
 
-static void reportCFGV2ResourceCost(Function &F,
-                                    const CFGV2PublicationPlan *Plan,
-                                    const GCNSubtarget &ST) {
+static std::pair<bool, DirectLDSProfitReason>
+reportCFGV2ResourceCost(Function &F, const CFGV2PublicationPlan *Plan,
+                        const GCNSubtarget &ST) {
   const CFGV2ResourceDecision Resource =
       Plan ? checkCFGV2Resources(F, ST) : CFGV2ResourceDecision();
   DirectLDSRegionCostFacts Facts;
@@ -1546,12 +1567,201 @@ static void reportCFGV2ResourceCost(Function &F,
     errs() << "null";
   errs() << ",\"payload_peak_is_ra_saving\":false,\"automatic_eligible\":false,"
             "\"transform_ready\":false,\"ir_changed\":false}\n";
+  return {Resource.Accepted, Cost.Reason};
 }
 
-static void reportCFGV2Publication(Function &F, ScalarEvolution &SE,
-                                   UniformityInfo &UI, DominatorTree &DT,
-                                   PostDominatorTree &PDT, AAResults &AA,
-                                   const GCNSubtarget &ST) {
+// The accepted expressions use only this finite modulo-arithmetic subset.
+// Check every expression before declarations or instructions are created.
+// Cancel only scalar bases proved uniform by the address proof. The remaining
+// byte displacement must be an exact affine expression in widened stride.
+// Sampling at zero and one is not used to infer linearity.
+static std::optional<unsigned>
+getCFGV2AffineStage(LoadInst &P, LoadInst &Reference, Value *Stride,
+                    ScalarEvolution &SE, UniformityInfo &UI,
+                    DominatorTree &DT) {
+  Value *Object = getUnderlyingObject(P.getPointerOperand());
+  auto *Arg = dyn_cast<Argument>(Object);
+  if (!Arg || !DT.dominates(&Reference, &P) ||
+      Object != getUnderlyingObject(Reference.getPointerOperand()) ||
+      !Arg->hasNoAliasAttr() || !Arg->onlyReadsMemory() ||
+      !Stride->getType()->isIntegerTy(32))
+    return std::nullopt;
+  StringRef Reason;
+  auto Address = proveCFGV2Address(P, SE, UI, DT, Reason);
+  auto RefAddress = proveCFGV2Address(Reference, SE, UI, DT, Reason);
+  if (!Address || !RefAddress)
+    return std::nullopt;
+  const SCEV *Delta = SE.getMinusSCEV(Address->Base, RefAddress->Base);
+  const SCEV *Parameter = SE.getZeroExtendExpr(
+      SE.getSCEV(Stride), Type::getInt64Ty(P.getContext()));
+  auto Coefficient = [&](auto &&Self,
+                         const SCEV *S) -> std::optional<uint64_t> {
+    if (S == Parameter)
+      return 1;
+    if (isa<SCEVConstant>(S))
+      return 0;
+    if (auto *A = dyn_cast<SCEVAddExpr>(S)) {
+      uint64_t Sum = 0;
+      for (const SCEV *Op : A->operands()) {
+        auto C = Self(Self, Op);
+        if (!C || *C > UINT64_MAX - Sum)
+          return std::nullopt;
+        Sum += *C;
+      }
+      return Sum;
+    }
+    if (auto *M = dyn_cast<SCEVMulExpr>(S)) {
+      auto *C = dyn_cast<SCEVConstant>(M->getOperand(0));
+      if (!C || M->getNumOperands() != 2 || C->getAPInt().isNegative())
+        return std::nullopt;
+      auto Inner = Self(Self, M->getOperand(1));
+      uint64_t N = C->getAPInt().getZExtValue();
+      if (!Inner || (N && *Inner > UINT64_MAX / N))
+        return std::nullopt;
+      return N * *Inner;
+    }
+    return std::nullopt;
+  };
+  auto C = Coefficient(Coefficient, Delta);
+  if (!C || *C % 16 || *C / 16 >= 4)
+    return std::nullopt;
+  return unsigned(*C / 16);
+}
+
+static bool hasCFGV2AffineStages(Function &F, const CFGV2PublicationPlan &Plan,
+                                 ScalarEvolution &SE, UniformityInfo &UI,
+                                 DominatorTree &DT) {
+  Value *Stride = nullptr;
+  for (Argument &A : F.args())
+    if (A.getType()->isIntegerTy()) {
+      if (Stride)
+        return false;
+      Stride = &A;
+    }
+  if (!Stride)
+    return false;
+  DenseMap<Value *, LoadInst *> References;
+  for (const auto &P : Plan.Producers) {
+    Value *Object = getUnderlyingObject(P.Load->getPointerOperand());
+    auto [It, Inserted] = References.try_emplace(Object, P.Load);
+    auto Stage = getCFGV2AffineStage(*P.Load, *It->second, Stride, SE, UI, DT);
+    if (!Stage || *Stage != P.Stage)
+      return false;
+  }
+  return true;
+}
+
+static bool canExpandCFGV2Address(const SCEV *S) {
+  if (isa<SCEVConstant, SCEVUnknown>(S))
+    return true;
+  if (auto *C = dyn_cast<SCEVIntegralCastExpr>(S))
+    return canExpandCFGV2Address(C->getOperand());
+  if (isa<SCEVAddExpr, SCEVMulExpr>(S)) {
+    for (const SCEV *Op : cast<SCEVNAryExpr>(S)->operands())
+      if (!canExpandCFGV2Address(Op))
+        return false;
+    return true;
+  }
+  return false;
+}
+
+// Do not attach inbounds, no-wrap, alignment, or alias assertions to the new
+// arithmetic. Equality and residual bounds were proved on the original IR.
+static Value *expandCFGV2Address(const SCEV *S, IRBuilder<> &B,
+                                 DenseMap<const SCEV *, Value *> &Cache) {
+  if (auto It = Cache.find(S); It != Cache.end())
+    return It->second;
+  Value *V = nullptr;
+  if (auto *C = dyn_cast<SCEVConstant>(S))
+    V = C->getValue();
+  else if (auto *U = dyn_cast<SCEVUnknown>(S))
+    V = U->getValue();
+  else if (auto *C = dyn_cast<SCEVIntegralCastExpr>(S)) {
+    Value *Op = expandCFGV2Address(C->getOperand(), B, Cache);
+    if (isa<SCEVZeroExtendExpr>(S))
+      V = B.CreateZExt(Op, S->getType());
+    else if (isa<SCEVSignExtendExpr>(S))
+      V = B.CreateSExt(Op, S->getType());
+    else
+      V = B.CreateTrunc(Op, S->getType());
+  } else {
+    auto *N = cast<SCEVNAryExpr>(S);
+    Value *Pointer = nullptr;
+    for (const SCEV *Op : N->operands()) {
+      Value *Part = expandCFGV2Address(Op, B, Cache);
+      if (Part->getType()->isPointerTy()) {
+        assert(!Pointer && isa<SCEVAddExpr>(S));
+        Pointer = Part;
+      } else if (!V)
+        V = Part;
+      else
+        V = isa<SCEVAddExpr>(S) ? B.CreateAdd(V, Part) : B.CreateMul(V, Part);
+    }
+    if (Pointer)
+      V = V ? B.CreateGEP(B.getInt8Ty(), Pointer, V) : Pointer;
+  }
+  Cache[S] = V;
+  return V;
+}
+
+static bool applyCFGV2Publication(Function &F, const CFGV2PublicationPlan &Plan,
+                                  DominatorTree &DT) {
+  IntrinsicInst *TID = nullptr;
+  for (Instruction &I : instructions(F))
+    if (auto *II = dyn_cast<IntrinsicInst>(&I))
+      if (II->getIntrinsicID() == Intrinsic::amdgcn_workitem_id_x &&
+          DT.dominates(II, Plan.Stages.front().InsertBefore)) {
+        TID = II;
+        break;
+      }
+  if (!TID)
+    return false;
+  for (const auto &P : Plan.Producers)
+    if (!canExpandCFGV2Address(P.Address.Base) ||
+        !canExpandCFGV2Address(P.Address.Residual))
+      return false;
+
+  const auto Layout = DirectLDSLayout::create("gfx90a", 64, 16);
+  // All 24 plans and all expansion forms are valid before this first mutation.
+  Function *Intrinsic = Intrinsic::getOrInsertDeclaration(
+      F.getParent(), Intrinsic::amdgcn_global_load_lds_base);
+  DenseMap<const SCEV *, Value *> Cache;
+  for (const auto &P : Plan.Producers) {
+    IRBuilder<> B(Plan.Stages[P.Stage].InsertBefore);
+    Value *Base = expandCFGV2Address(P.Address.Base, B, Cache);
+    Value *Residual = expandCFGV2Address(P.Address.Residual, B, Cache);
+    Value *Offset = B.CreateTrunc(Residual, B.getInt32Ty());
+    // deriveCFGV2Address enumerated every lane against this same layout.
+    // floor(tid / wave-size) is constant within a wave, including partial
+    // waves.
+    Value *Wave = B.CreateUDiv(TID, B.getInt32(Layout->getWaveSize()));
+    Value *WaveBytes =
+        B.CreateMul(Wave, B.getInt32(Layout->getFootprintBytes()));
+    Value *LDSOffset = B.CreateAdd(WaveBytes, B.getInt32(P.GroupBase));
+    // The proof above establishes equal values in every active lane. Express
+    // that fact as an operation, not metadata or a global uniformity claim.
+    Value *ScalarLDSOffset = B.CreateIntrinsic(Intrinsic::amdgcn_readfirstlane,
+                                               {B.getInt32Ty()}, {LDSOffset});
+    Value *LDSBase = B.CreateGEP(B.getInt8Ty(), Plan.Tile, ScalarLDSOffset);
+    B.CreateCall(Intrinsic,
+                 {Base, Offset, LDSBase, B.getInt32(16), B.getInt32(0)});
+  }
+  // No old value is removed until every new call exists.
+  for (const auto &P : Plan.Producers)
+    for (StoreInst *S : P.Stores)
+      S->eraseFromParent();
+  for (const auto &P : Plan.Producers)
+    for (ExtractElementInst *E : P.Extracts)
+      E->eraseFromParent();
+  for (const auto &P : Plan.Producers)
+    P.Load->eraseFromParent();
+  return true;
+}
+
+static bool runCFGV2Publication(Function &F, ScalarEvolution &SE,
+                                UniformityInfo &UI, DominatorTree &DT,
+                                PostDominatorTree &PDT, AAResults &AA,
+                                const GCNSubtarget &ST) {
   SmallVector<LoadInst *, 24> Producers;
   SmallVector<std::string, 8> MatcherReasons;
   const bool Matched =
@@ -1639,7 +1849,29 @@ static void reportCFGV2Publication(Function &F, ScalarEvolution &SE,
     }
   }
   errs() << "]}\n";
-  reportCFGV2ResourceCost(F, Plan ? &*Plan : nullptr, ST);
+  const auto [ResourceAccepted, CostReason] =
+      reportCFGV2ResourceCost(F, Plan ? &*Plan : nullptr, ST);
+  const bool AffineStages = Plan && hasCFGV2AffineStages(F, *Plan, SE, UI, DT);
+  const bool Selected =
+      Plan && ResourceAccepted && AffineStages &&
+      allowsDirectLDSUnknownCostExperiment(
+          DirectLDSCFGV2Atomic, DirectLDSCFGV2AllowUnknownCost, CostReason);
+  const bool Changed = Selected && applyCFGV2Publication(F, *Plan, DT);
+  StringRef SelectionReason =
+      !Plan                             ? "publication-plan-unavailable"
+      : !ResourceAccepted               ? "resource-decision-rejected"
+      : !AffineStages                   ? "unproved-affine-stage-bases"
+      : !DirectLDSCFGV2AllowUnknownCost ? "unknown-cost-needs-explicit-override"
+      : CostReason != DirectLDSProfitReason::UnknownFact ? "cost-not-unknown"
+      : !Changed ? "unsupported-address-expansion"
+                 : "explicit-unknown-cost-experiment";
+  errs() << "AMDGPU-DIRECT-LDS-CFG-V2-TRANSFORM {\"function\":\"" << F.getName()
+         << "\",\"experimental_selected\":" << (Changed ? "true" : "false")
+         << ",\"reason\":\"" << SelectionReason << "\",\"allow_unknown_cost\":"
+         << (DirectLDSCFGV2AllowUnknownCost ? "true" : "false")
+         << ",\"automatic_eligible\":false,\"ir_changed\":"
+         << (Changed ? "true" : "false") << "}\n";
+  return Changed;
 }
 
 static bool isAllowedCall(const CallBase &CB) {
@@ -2072,12 +2304,12 @@ static bool runAutoDirectLDS(Function &F, LoopInfo &LI, ScalarEvolution &SE,
 
 char AMDGPUCFGV2PublicationLegacy::ID = 0;
 INITIALIZE_PASS_BEGIN(AMDGPUCFGV2PublicationLegacy, "amdgpu-cfg-v2-publication",
-                      "AMDGPU diagnostic CFG v2 publication plan", false, true)
+                      "AMDGPU experimental CFG v2 publication", false, false)
 INITIALIZE_PASS_DEPENDENCY(ScalarEvolutionWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(UniformityInfoWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(AAResultsWrapperPass)
 INITIALIZE_PASS_END(AMDGPUCFGV2PublicationLegacy, "amdgpu-cfg-v2-publication",
-                    "AMDGPU diagnostic CFG v2 publication plan", false, true)
+                    "AMDGPU experimental CFG v2 publication", false, false)
 
 bool llvm::isAMDGPUCFGV2PublicationEnabled() { return DirectLDSCFGV2Atomic; }
 
@@ -2090,7 +2322,7 @@ bool AMDGPUCFGV2PublicationLegacy::runOnFunction(Function &F) {
   if (DirectLDSCFGV2Atomic) {
     DominatorTree DT(F);
     PostDominatorTree PDT(F);
-    reportCFGV2Publication(
+    return runCFGV2Publication(
         F, getAnalysis<ScalarEvolutionWrapperPass>().getSE(),
         getAnalysis<UniformityInfoWrapperPass>().getUniformityInfo(), DT, PDT,
         getAnalysis<AAResultsWrapperPass>().getAAResults(),
@@ -2101,14 +2333,18 @@ bool AMDGPUCFGV2PublicationLegacy::runOnFunction(Function &F) {
 
 PreservedAnalyses
 AMDGPUCFGV2PublicationPass::run(Function &F, FunctionAnalysisManager &FAM) {
-  if (DirectLDSCFGV2Atomic)
-    reportCFGV2Publication(
-        F, FAM.getResult<ScalarEvolutionAnalysis>(F),
-        FAM.getResult<UniformityInfoAnalysis>(F),
-        FAM.getResult<DominatorTreeAnalysis>(F),
-        FAM.getResult<PostDominatorTreeAnalysis>(F),
-        FAM.getResult<AAManager>(F),
-        *static_cast<const GCNSubtarget *>(TM.getSubtargetImpl(F)));
+  if (DirectLDSCFGV2Atomic &&
+      runCFGV2Publication(
+          F, FAM.getResult<ScalarEvolutionAnalysis>(F),
+          FAM.getResult<UniformityInfoAnalysis>(F),
+          FAM.getResult<DominatorTreeAnalysis>(F),
+          FAM.getResult<PostDominatorTreeAnalysis>(F),
+          FAM.getResult<AAManager>(F),
+          *static_cast<const GCNSubtarget *>(TM.getSubtargetImpl(F)))) {
+    PreservedAnalyses PA;
+    PA.preserveSet<CFGAnalyses>();
+    return PA;
+  }
   return PreservedAnalyses::all();
 }
 

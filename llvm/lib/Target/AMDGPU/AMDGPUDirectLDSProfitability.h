@@ -176,6 +176,11 @@ StringRef getDirectLDSRegionCostTermName(DirectLDSRegionCostTerm Term);
 DirectLDSRegionCostResult
 evaluateDirectLDSRegionCost(const DirectLDSRegionCostFacts &Facts);
 
+/// Unknown cost is the only permitted experimental policy override.
+/// The caller must separately require every safety and resource proof.
+bool allowsDirectLDSUnknownCostExperiment(bool Feature, bool Override,
+                                          DirectLDSProfitReason CostReason);
+
 /// Evaluate a complete staged-to-direct candidate. This function calls the
 /// layout matcher. It does not reproduce placement rules. It supports exact
 /// gfx90a wave64 layouts and direct widths of 4, 8, 12, and 16 bytes.

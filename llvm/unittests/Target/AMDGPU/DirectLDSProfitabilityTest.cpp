@@ -540,4 +540,31 @@ TEST(DirectLDSProfitabilityTest, RegionArithmeticOverflowRejects) {
             DirectLDSProfitReason::Overflow);
 }
 
+TEST(DirectLDSProfitabilityTest, ExperimentalOverrideAllowsOnlyUnknownCost) {
+  for (bool Feature : {false, true})
+    for (bool Override : {false, true}) {
+      EXPECT_EQ(allowsDirectLDSUnknownCostExperiment(
+                    Feature, Override, DirectLDSProfitReason::UnknownFact),
+                Feature && Override);
+      for (auto Reason : {DirectLDSProfitReason::Profitable,
+                          DirectLDSProfitReason::NotProfitable,
+                          DirectLDSProfitReason::OccupancyLossNotPaid,
+                          DirectLDSProfitReason::Overflow,
+                          DirectLDSProfitReason::InvalidInput,
+                          DirectLDSProfitReason::MissingResourceProof})
+        EXPECT_FALSE(
+            allowsDirectLDSUnknownCostExperiment(Feature, Override, Reason));
+    }
+}
+
+TEST(DirectLDSProfitabilityTest, EvaluatedNonpositiveCostCannotUseOverride) {
+  for (uint64_t Setup : {24u, 25u}) {
+    auto F = regionFacts();
+    F.Instructions[unsigned(DirectLDSRegionCostTerm::OneTimeSetup)] = Setup;
+    auto Cost = evaluateDirectLDSRegionCost(F);
+    ASSERT_EQ(Cost.Reason, DirectLDSProfitReason::NotProfitable);
+    EXPECT_FALSE(allowsDirectLDSUnknownCostExperiment(true, true, Cost.Reason));
+  }
+}
+
 } // namespace

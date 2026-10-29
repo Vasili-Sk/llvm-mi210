@@ -310,3 +310,36 @@ Automatic eligibility stays false. Both `transform_ready` and `ir_changed` stay 
 This is a conservative policy checkpoint, not the original positive-profitability gate.
 Generic positive unit cases test the arithmetic evaluator only. They do not certify
 machine facts for this extraction. No experimental emission or cost override is added.
+
+## Explicit unknown-cost extraction experiment
+
+The hidden option `-amdgpu-direct-lds-cfg-v2-allow-unknown-cost` has no effect alone.
+It requires `-amdgpu-direct-lds-cfg-v2-atomic`.
+It permits only an `unknown-fact` cost result. A known tie, negative benefit,
+overflow, invalid cost, or missing resource proof does not become unknown.
+This is not ordinary automatic eligibility or a positive profitability certificate.
+
+The experimental early pass consumes the complete immutable publication plan at
+its proved point before argument lowering. It requires resource admission and
+exact affine stage dependence after cancellation of a common uniform source base.
+A and B keep separate original argument provenance. Unknown, divergent, nonlinear,
+wrapping narrow, negative, and inconsistent stage coefficients reject.
+
+The pass validates all 24 plans and every address expansion before it creates
+instructions or declarations. It creates all explicit-base direct calls at the
+stage publication points. Only then does it remove old payload loads, extracts,
+and LDS stores. New arithmetic has no invented no-wrap or inbounds flags.
+The target layout supplies each wave/group LDS base. An internal readfirstlane
+operation expresses the proved within-wave equality without uniformity metadata.
+
+Immutable proof reports still say `ir_changed=false`. A separate TRANSFORM report
+states experimental selection and actual IR change. Both pass managers invalidate
+changed value analyses while preserving the unchanged CFG.
+
+The source MMO for a dynamic global offset has an unknown location in global
+address space. It must not falsely describe a fixed-width access at the scalar
+base. The separate LDS-store MMO covers the complete wave destination.
+Late m0 setup, VMEM completion, DS completion, and useful first-read protection
+remain required. Candidate machine facts do not fill generic cost bounds.
+The maintained experiment refuses GPU launch on unsupported read geometry,
+missing waits, missing m0 hazard gaps, spills, private memory, or invalid resources.

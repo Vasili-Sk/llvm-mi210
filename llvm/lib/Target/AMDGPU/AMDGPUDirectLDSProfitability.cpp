@@ -313,3 +313,9 @@ AMDGPU::evaluateDirectLDSRegionCost(const DirectLDSRegionCostFacts &F) {
   R.Reason = DirectLDSProfitReason::Profitable;
   return R;
 }
+
+bool AMDGPU::allowsDirectLDSUnknownCostExperiment(
+    bool Feature, bool Override, DirectLDSProfitReason CostReason) {
+  return Feature && Override &&
+         CostReason == DirectLDSProfitReason::UnknownFact;
+}

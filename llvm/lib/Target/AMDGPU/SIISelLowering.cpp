@@ -1919,11 +1919,13 @@ void SITargetLowering::getTgtMemIntrinsic(SmallVectorImpl<IntrinsicInfo> &Infos,
     if (IsVolatile)
       Flags |= MachineMemOperand::MOVolatile;
 
-    // The dynamic per-lane byte offset is an explicit instruction operand.
-    // Keep the uniform global base as the load alias identity.
+    // A dynamic byte offset cannot be represented as a fixed-width access at
+    // the scalar base. Keep its global address space, but no false base-only
+    // alias location. The encoded access still has the selected data width.
     Info.opc = ISD::INTRINSIC_VOID;
     Info.memVT = EVT::getIntegerVT(CI.getContext(), Width * 8);
-    Info.ptrVal = CI.getArgOperand(0);
+    Info.ptrVal = static_cast<const Value *>(nullptr);
+    Info.fallbackAddressSpace = AMDGPUAS::GLOBAL_ADDRESS;
     Info.flags = Flags | MachineMemOperand::MOLoad;
     Infos.push_back(Info);
 
@@ -1933,6 +1935,7 @@ void SITargetLowering::getTgtMemIntrinsic(SmallVectorImpl<IntrinsicInfo> &Infos,
     Info.memVT = EVT::getIntegerVT(CI.getContext(),
                                    Width * 8 * Subtarget->getWavefrontSize());
     Info.ptrVal = CI.getArgOperand(2);
+    Info.fallbackAddressSpace.reset();
     Info.flags = Flags | MachineMemOperand::MOStore;
     Infos.push_back(Info);
     return;
