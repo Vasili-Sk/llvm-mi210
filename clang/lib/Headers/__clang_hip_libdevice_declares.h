@@ -40,6 +40,7 @@ __device__ __attribute__((pure)) float __ocml_erfcinv_f32(float);
 __device__ __attribute__((pure)) float __ocml_erfcx_f32(float);
 __device__ __attribute__((pure)) float __ocml_erf_f32(float);
 __device__ __attribute__((pure)) float __ocml_erfinv_f32(float);
+__device__ __attribute__((pure)) float __ocml_exp10_f32(float);
 __device__ __attribute__((pure)) float __ocml_expm1_f32(float);
 __device__ __attribute__((const)) float __ocml_fdim_f32(float, float);
 __device__ __attribute__((const)) __device__ float __ocml_fmod_f32(float,
@@ -49,6 +50,9 @@ __device__ __attribute__((const)) int __ocml_ilogb_f32(float);
 __device__ float __ocml_j0_f32(float);
 __device__ float __ocml_j1_f32(float);
 __device__ float __ocml_lgamma_f32(float);
+__device__ __attribute__((pure)) float __ocml_log10_f32(float);
+__device__ __attribute__((pure)) float __ocml_log2_f32(float);
+__device__ __attribute__((pure)) float __ocml_log_f32(float);
 __device__ __attribute__((pure)) float __ocml_log1p_f32(float);
 __device__ float __ocml_modf_f32(float, __PRIVATE_AS float *);
 __device__ __attribute__((const)) float __ocml_nextafter_f32(float, float);
