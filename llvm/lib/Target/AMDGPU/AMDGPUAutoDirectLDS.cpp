@@ -17,6 +17,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/AliasAnalysis.h"
+#include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/ScalarEvolution.h"
@@ -43,6 +44,8 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Target/CGPassBuilderOption.h"
+#include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/ValueMapper.h"
 #include <array>
 
 using namespace llvm;
@@ -95,7 +98,6 @@ public:
     AU.addRequired<ScalarEvolutionWrapperPass>();
     AU.addRequired<UniformityInfoWrapperPass>();
     AU.addRequired<AAResultsWrapperPass>();
-    AU.setPreservesCFG();
   }
 };
 
@@ -2461,19 +2463,16 @@ buildCFGV2B128Plan(Function &F, ScalarEvolution &SE, UniformityInfo &UI,
   return Result;
 }
 
-static bool applyCFGV2B128Plan(Function &F, const CFGV2B128Plan &Bridge,
-                               DominatorTree &DT) {
-  const auto &Plan = Bridge.Publication;
-  if (!emitCFGV2Publication(F, Plan, DT))
-    return false;
+static void remapCFGV2B128Pairs(GlobalVariable *Tile,
+                                ArrayRef<CFGV2B128Pair> Pairs) {
   auto Layout = *DirectLDSLayout::create("gfx90a", 64, 16);
   // Every footprint, pair, logical value, and expansion form was validated.
   // Reconstruct both vectors together. Each distinct b128 supplies two words.
-  for (const auto &Pair : Bridge.Pairs) {
+  for (const auto &Pair : Pairs) {
     IRBuilder<> B(Pair.Reads[0]);
     Value *Off = B.CreateSub(
         B.CreatePtrToInt(Pair.Reads[0]->getPointerOperand(), B.getInt32Ty()),
-        B.CreatePtrToInt(Plan.Tile, B.getInt32Ty()));
+        B.CreatePtrToInt(Tile, B.getInt32Ty()));
     if (Pair.IsB)
       Off = B.CreateSub(Off, B.getInt32(16384));
     Value *HalfRow = B.CreateLShr(Off, 7);
@@ -2500,7 +2499,7 @@ static bool applyCFGV2B128Plan(Function &F, const CFGV2B128Plan &Bridge,
     for (unsigned J = 0; J != 4; ++J) {
       Value *Byte = B.CreateAdd(Base, B.getInt32(*Layout.getByteOffset(0, J)));
       Planes[J] = B.CreateAlignedLoad(
-          Pair.Reads[0]->getType(), B.CreateGEP(B.getInt8Ty(), Plan.Tile, Byte),
+          Pair.Reads[0]->getType(), B.CreateGEP(B.getInt8Ty(), Tile, Byte),
           Align(16), "ck.transport");
     }
     for (unsigned K = 0; K != 2; ++K) {
@@ -2512,6 +2511,14 @@ static bool applyCFGV2B128Plan(Function &F, const CFGV2B128Plan &Bridge,
       Pair.Reads[K]->replaceAllUsesWith(V);
     }
   }
+}
+
+static bool applyCFGV2B128Plan(Function &F, const CFGV2B128Plan &Bridge,
+                               DominatorTree &DT) {
+  const auto &Plan = Bridge.Publication;
+  if (!emitCFGV2Publication(F, Plan, DT))
+    return false;
+  remapCFGV2B128Pairs(Plan.Tile, Bridge.Pairs);
   // No old memory event is removed until all 24 calls and all remaps exist.
   for (const auto &Pair : Bridge.Pairs)
     for (LoadInst *Read : Pair.Reads)
@@ -2523,6 +2530,869 @@ static bool applyCFGV2B128Plan(Function &F, const CFGV2B128Plan &Bridge,
   for (const auto &P : Plan.Producers)
     P.Load->eraseFromParent();
   return true;
+}
+
+// The actual application is a distinct domain from the V04/V05 extraction.
+// Facts below are conditional on an in-kernel guard, never host promises.
+struct CFGV2ActualB1Plan {
+  SmallVector<IntrinsicInst *, 24> Raw;
+  SmallVector<StoreInst *, 24> Stores;
+  SmallVector<LoadInst *, 48> Reads;
+  SmallVector<IntrinsicInst *, 28> Barriers;
+  SmallVector<IntrinsicInst *, 256> Math;
+  SmallVector<CFGV2B128Pair, 24> Pairs;
+  SmallVector<PHINode *, 6> Payloads;
+  SmallVector<Instruction *, 128> Escapes;
+  SmallVector<LoadInst *, 16> Fields;
+  DenseMap<Value *, APInt> Known;
+  SmallVector<std::pair<Instruction *, APInt>, 32> GuardedConstants;
+  DenseMap<BasicBlock *, BasicBlock *> Pred;
+  GlobalVariable *Tile = nullptr;
+  BasicBlock *Preheader = nullptr, *Body = nullptr, *Drain = nullptr;
+  Instruction *Join = nullptr;
+  std::array<Value *, 2> Bases{}, FlatBases{};
+  std::array<IntrinsicInst *, 4> PublicationWaits{};
+};
+
+// These are the actual Problem fields, not a serialized surrogate argument.
+static constexpr std::array<uint32_t, 17> CFGV2ActualB1Fields = {
+    256, 128, 256, 256, 256, 0, 0, 128, 1, 256, 128, 256, 256, 16, 16, 1, 1};
+
+class CFGV2ActualB1Eval {
+  const CFGV2ActualB1Plan &P;
+  const DataLayout &DL;
+  DenseMap<Value *, APInt> Cache;
+  unsigned Lane;
+public:
+  CFGV2ActualB1Eval(const CFGV2ActualB1Plan &P, const DataLayout &DL,
+                    unsigned Lane) : P(P), DL(DL), Lane(Lane) {}
+  std::optional<APInt> get(Value *V, unsigned Depth = 0) {
+    if (Depth > 256)
+      return std::nullopt;
+    if (auto *C = dyn_cast<ConstantInt>(V))
+      return C->getValue();
+    if (auto I = P.Known.find(V); I != P.Known.end())
+      return I->second;
+    if (auto I = Cache.find(V); I != Cache.end())
+      return I->second;
+    auto *I = dyn_cast<Instruction>(V);
+    if (!I || !I->getType()->isIntegerTy())
+      return std::nullopt;
+    std::optional<APInt> Result;
+    if (auto *Phi = dyn_cast<PHINode>(I)) {
+      auto It = P.Pred.find(Phi->getParent());
+      if (It == P.Pred.end())
+        return std::nullopt;
+      Result = get(Phi->getIncomingValueForBlock(It->second), Depth + 1);
+    } else if (auto *II = dyn_cast<IntrinsicInst>(I)) {
+      switch (II->getIntrinsicID()) {
+      case Intrinsic::amdgcn_workitem_id_x:
+        Result = APInt(32, Lane);
+        break;
+      case Intrinsic::amdgcn_workgroup_id_x:
+      case Intrinsic::amdgcn_workgroup_id_y:
+      case Intrinsic::amdgcn_workgroup_id_z:
+        Result = APInt(32, 0);
+        break;
+      case Intrinsic::amdgcn_readfirstlane: {
+        CFGV2ActualB1Eval First(P, DL, Lane & ~63U);
+        Result = First.get(II->getArgOperand(0), Depth + 1);
+        break;
+      }
+      default:
+        return std::nullopt;
+      }
+    } else if (isa<FreezeInst>(I)) {
+      Result = get(I->getOperand(0), Depth + 1);
+    } else {
+      SmallVector<Constant *, 3> Ops;
+      for (Value *Op : I->operands()) {
+        auto C = get(Op, Depth + 1);
+        if (!C)
+          return std::nullopt;
+        Ops.push_back(ConstantInt::get(I->getContext(), *C));
+      }
+      // LLVM folds bitvectors, including signed division and exact shifts.
+      // A poison/undef result is never evidence for a guarded address.
+      if (auto *C = dyn_cast_or_null<ConstantInt>(
+              ConstantFoldInstOperands(I, Ops, DL)))
+        Result = C->getValue();
+    }
+    if (Result)
+      Cache.insert_or_assign(V, *Result);
+    return Result;
+  }
+  std::optional<int64_t> pointer(Value *V, Value *Base, unsigned Depth = 0) {
+    if (V == Base)
+      return 0;
+    auto *G = dyn_cast<GEPOperator>(V);
+    if (!G || Depth > 64)
+      return std::nullopt;
+    auto Initial = pointer(G->getPointerOperand(), Base, Depth + 1);
+    unsigned Bits = DL.getIndexSizeInBits(G->getPointerAddressSpace());
+    if (!Initial || Bits > 64)
+      return std::nullopt;
+    APInt Offset(Bits, uint64_t(*Initial));
+    auto GTI = gep_type_begin(G);
+    for (Value *Index : G->indices()) {
+      if (StructType *ST = GTI.getStructTypeOrNull()) {
+        auto *C = dyn_cast<ConstantInt>(Index);
+        if (!C || C->getZExtValue() >= ST->getNumElements())
+          return std::nullopt;
+        Offset += APInt(Bits, DL.getStructLayout(ST)->getElementOffset(C->getZExtValue()));
+      } else {
+        auto N = get(Index);
+        auto Size = DL.getTypeAllocSize(GTI.getIndexedType());
+        if (!N || Size.isScalable())
+          return std::nullopt;
+        Offset += N->sextOrTrunc(Bits) * APInt(Bits, Size.getFixedValue());
+      }
+      ++GTI;
+    }
+    return Offset.getSExtValue();
+  }
+};
+
+static std::optional<CFGV2ActualB1Plan>
+buildCFGV2ActualB1Plan(Function &F, UniformityInfo &UI, DominatorTree &DT,
+                      const GCNSubtarget &ST, bool DAG, StringRef &Reason) {
+  auto Reject = [&](StringRef R) -> std::optional<CFGV2ActualB1Plan> {
+    Reason = R;
+    return std::nullopt;
+  };
+  const DataLayout &DL = F.getDataLayout();
+  if (!DAG || ST.getCPU() != "gfx90a" || ST.getWavefrontSize() != 64 ||
+      F.getParent()->getTargetTriple().getOS() != Triple::AMDHSA ||
+      F.getCallingConv() != CallingConv::AMDGPU_KERNEL)
+    return Reject("actual-b1-target-or-backend");
+  if (F.arg_size() != 1 || !F.getArg(0)->hasByRefAttr() ||
+      F.getArg(0)->getType()->getPointerAddressSpace() != 4 ||
+      F.getArg(0)->getParamAlign() != Align(8) || F.getArg(0)->hasInRegAttr() ||
+      DL.getTypeAllocSize(F.getArg(0)->getParamByRefType()) != 136 ||
+      !F.hasFnAttribute("amdgpu-no-implicitarg-ptr"))
+    return Reject("actual-b1-abi-or-preload");
+  if (ST.getFlatWorkGroupSizes(F) != std::pair(1U, 256U) || F.size() != 9)
+    return Reject("actual-b1-workgroup-or-cfg");
+  if (!F.getName().starts_with("_ZN2ck35kernel_gemm_xdl_cshuffle_v3_multi_d") ||
+      !F.getName().contains("Lb1ELNS_25InMemoryDataOperationEnumE0") ||
+      !F.getName().ends_with("Li2ELNS_10TailNumberE10EEEvNT_8ArgumentE") ||
+      F.getMetadata("reqd_work_group_size") || !F.getArg(0)->onlyReadsMemory() ||
+      DL.getPointerSizeInBits(1) != 64 || DL.getIndexSizeInBits(1) != 64 ||
+      DL.getIndexSizeInBits(3) != 32)
+    return Reject("actual-b1-entry-contract");
+  CFGV2ActualB1Plan P;
+  DenseMap<Instruction *, unsigned> Order;
+  SmallVector<LoadInst *, 48> AllReaders;
+  for (Instruction &I : instructions(F)) {
+    Order[&I] = Order.size();
+    if (auto *L = dyn_cast<LoadInst>(&I)) {
+      if (L->getPointerAddressSpace() == 4) {
+        int64_t Off = 0;
+        Value *Base = GetPointerBaseWithConstantOffset(L->getPointerOperand(), Off, DL);
+        if (Base != F.getArg(0) || !L->isSimple() || !UI.isUniformAtDef(L))
+          return Reject("actual-b1-record-provenance");
+        if (L->getType()->isIntegerTy(32)) {
+          if (Off < 16 || Off >= 84 || Off % 4)
+            return Reject("actual-b1-record-field");
+          P.Known.insert({L, APInt(32, CFGV2ActualB1Fields[(Off - 16) / 4])});
+          P.Fields.push_back(L);
+        } else if (!L->getType()->isPointerTy() || Off < 88 || Off > 120 || Off % 8)
+          return Reject("actual-b1-record-field");
+      }
+      if (L->getPointerAddressSpace() == 3 &&
+          L->getType() == FixedVectorType::get(Type::getInt32Ty(F.getContext()), 4))
+        AllReaders.push_back(L);
+    }
+    if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
+      switch (II->getIntrinsicID()) {
+      case Intrinsic::amdgcn_raw_ptr_buffer_load:
+        if (II->getType() == FixedVectorType::get(Type::getInt32Ty(F.getContext()), 4))
+          P.Raw.push_back(II);
+        break;
+      case Intrinsic::amdgcn_s_barrier:
+        P.Barriers.push_back(II);
+        break;
+      case Intrinsic::amdgcn_mfma_i32_32x32x8i8:
+        P.Math.push_back(II);
+        break;
+      default:
+        break;
+      }
+    }
+    if (auto *S = dyn_cast<StoreInst>(&I))
+      if (S->getPointerAddressSpace() == 3 &&
+          S->getValueOperand()->getType() == FixedVectorType::get(Type::getInt32Ty(F.getContext()), 4))
+        P.Stores.push_back(S);
+  }
+  if (P.Raw.size() != 24 || P.Stores.size() != 24 || AllReaders.size() != 48 ||
+      P.Barriers.size() != 28 || P.Math.size() != 256 || P.Fields.empty())
+    return Reject("actual-b1-incomplete-events");
+  std::array<unsigned, 17> FieldUses{};
+  for (LoadInst *L : P.Fields) {
+    int64_t Offset = 0;
+    GetPointerBaseWithConstantOffset(L->getPointerOperand(), Offset, DL);
+    ++FieldUses[(Offset - 16) / 4];
+  }
+  for (unsigned N = 0; N != 17; ++N)
+    if (FieldUses[N] != unsigned(N <= 8 || N == 11 || N == 13))
+      return Reject("actual-b1-incomplete-record-guard");
+  P.Reads = AllReaders;
+  P.Preheader = P.Raw[0]->getParent();
+  P.Body = P.Reads[0]->getParent();
+  P.Drain = P.Reads[24]->getParent();
+  P.Join = P.Math.back()->getNextNode();
+  if (!P.Join || P.Join->getParent() != P.Drain ||
+      P.Drain->getSinglePredecessor() != P.Body ||
+      !DT.dominates(P.Preheader, P.Body) || !DT.dominates(P.Body, P.Drain))
+    return Reject("actual-b1-region-boundary");
+  unsigned ThreadIDs = 0, Waits = 0;
+  for (Instruction &I : instructions(F))
+    if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
+      if (II->getIntrinsicID() == Intrinsic::amdgcn_workitem_id_x) {
+        if (II->getParent() != P.Preheader || !DT.dominates(II, P.Raw[0]))
+          return Reject("actual-b1-thread-id-placement");
+        ++ThreadIDs;
+      }
+      if (II->getIntrinsicID() == Intrinsic::amdgcn_s_waitcnt) {
+        if (!match(II->getArgOperand(0), m_SpecificInt(49279)))
+          return Reject("actual-b1-changed-wait");
+        ++Waits;
+      }
+      if (II->getIntrinsicID() == Intrinsic::experimental_noalias_scope_decl &&
+          !DT.dominates(II, P.Raw[0]))
+        return Reject("actual-b1-scope-declaration-placement");
+    }
+  if (ThreadIDs != 1 || Waits != 24)
+    return Reject("actual-b1-thread-id-or-wait-count");
+  // Derive the one real B1 execution from the actual branch/phi SSA. Reject
+  // any changed init/step/latch or another path, rather than sampling a loop.
+  BasicBlock *Current = &F.getEntryBlock(), *Previous = nullptr;
+  SmallPtrSet<BasicBlock *, 12> Visited;
+  while (Current != P.Drain) {
+    if (!Visited.insert(Current).second)
+      return Reject("actual-b1-taken-backedge");
+    if (Previous)
+      P.Pred[Current] = Previous;
+    auto *Br = dyn_cast<CondBrInst>(Current->getTerminator());
+    auto *Jump = dyn_cast<UncondBrInst>(Current->getTerminator());
+    if (!Br && !Jump)
+      return Reject("actual-b1-terminator");
+    unsigned Successor = 0;
+    if (Br) {
+      std::optional<APInt> First;
+      for (unsigned Lane = 0; Lane != 256; ++Lane) {
+        CFGV2ActualB1Eval E(P, DL, Lane);
+        auto Test = E.get(Br->getCondition());
+        if (!Test || (First && *First != *Test))
+          return Reject("actual-b1-unproved-uniform-path");
+        First = Test;
+      }
+      Successor = First->isZero() ? 1 : 0;
+    }
+    Previous = Current;
+    Current = Br ? Br->getSuccessor(Successor) : Jump->getSuccessor(0);
+  }
+  P.Pred[P.Drain] = Previous;
+  if (Previous != P.Body || P.Pred.lookup(P.Body) != P.Preheader)
+    return Reject("actual-b1-not-one-body");
+  auto *Latch = dyn_cast<CondBrInst>(P.Body->getTerminator());
+  auto *Cmp = Latch ? dyn_cast<ICmpInst>(Latch->getCondition()) : nullptr;
+  Value *IVValue = nullptr;
+  if (!Cmp || Cmp->getPredicate() != ICmpInst::ICMP_SLT ||
+      Latch->getSuccessor(0) != P.Body || Latch->getSuccessor(1) != P.Drain ||
+      !match(Cmp->getOperand(0), m_Add(m_Value(IVValue), m_SpecificInt(2))))
+    return Reject("actual-b1-i32-latch");
+  auto *IV = dyn_cast<PHINode>(IVValue);
+  if (!IV || !IV->getType()->isIntegerTy(32) || IV->getNumIncomingValues() != 2 ||
+      !match(IV->getIncomingValueForBlock(P.Preheader), m_Zero()) ||
+      IV->getIncomingValueForBlock(P.Body) != Cmp->getOperand(0) || !UI.isUniformAtDef(IV))
+    return Reject("actual-b1-i32-recurrence");
+  for (LoadInst *L : P.Fields)
+    if (!DT.dominates(L, P.Raw[0]))
+      return Reject("actual-b1-unavailable-guard-field");
+
+  auto InRegion = [&](Instruction *I) {
+    return (I->getParent() == P.Preheader && Order[I] >= Order[P.Raw[0]]) ||
+           I->getParent() == P.Body ||
+           (I->getParent() == P.Drain && Order[I] < Order[P.Join]);
+  };
+  // All scope declarations stay in the common prefix. No array-readonly
+  // assumption follows from the readonly argument record. Instead, prove no
+  // global write (or unclassified effect) in any source-motion window.
+  for (Instruction &I : instructions(F)) {
+    if (isa<AllocaInst>(I) || isa<FenceInst>(I))
+      return Reject("actual-b1-private-or-fence");
+    if (InRegion(&I)) {
+      if (auto *S = dyn_cast<StoreInst>(&I)) {
+        if (!is_contained(P.Stores, S) || !S->isSimple() ||
+            S->getMetadata(LLVMContext::MD_nontemporal) || S->getAlign() < Align(16))
+          return Reject("actual-b1-region-write");
+      } else if (auto *L = dyn_cast<LoadInst>(&I)) {
+        if (!is_contained(P.Reads, L) || !L->isSimple() ||
+            L->getMetadata(LLVMContext::MD_nontemporal) || L->getAlign() < Align(16))
+          return Reject("actual-b1-region-reader");
+      } else if (auto *Call = dyn_cast<CallBase>(&I)) {
+        auto *II = dyn_cast<IntrinsicInst>(Call);
+        if (!II)
+          return Reject("actual-b1-region-call");
+        switch (II->getIntrinsicID()) {
+        case Intrinsic::amdgcn_raw_ptr_buffer_load:
+          if (!is_contained(P.Raw, II))
+            return Reject("actual-b1-extra-raw-reader");
+          break;
+        case Intrinsic::amdgcn_make_buffer_rsrc:
+        case Intrinsic::amdgcn_mfma_i32_32x32x8i8:
+        case Intrinsic::amdgcn_s_barrier:
+        case Intrinsic::amdgcn_s_waitcnt:
+        case Intrinsic::amdgcn_sched_barrier:
+        case Intrinsic::amdgcn_s_setprio:
+          break;
+        default:
+          return Reject("actual-b1-unclassified-effect");
+        }
+      } else if (I.mayReadOrWriteMemory() || I.mayHaveSideEffects())
+        return Reject("actual-b1-unclassified-effect");
+      if (!I.getType()->isVoidTy())
+        for (User *U : I.users()) {
+          auto *Outside = dyn_cast<Instruction>(U);
+          if (!Outside || (!InRegion(Outside) &&
+              (Outside->getParent() != P.Drain || Order[Outside] < Order[P.Join])))
+            return Reject("actual-b1-escaping-region-value");
+          if (!InRegion(Outside) && !is_contained(P.Escapes, &I))
+            P.Escapes.push_back(&I);
+        }
+    }
+  }
+  for (unsigned S = 0; S != 4; ++S) {
+    auto *Publish = P.Barriers[3 * S];
+    auto *Release = P.Barriers[3 * S + 2];
+    auto *W = dyn_cast_or_null<IntrinsicInst>(Publish->getPrevNode());
+    auto *RW = dyn_cast_or_null<IntrinsicInst>(Release->getPrevNode());
+    if (!W || !RW || W->getIntrinsicID() != Intrinsic::amdgcn_s_waitcnt ||
+        RW->getIntrinsicID() != Intrinsic::amdgcn_s_waitcnt ||
+        !match(W->getArgOperand(0), m_SpecificInt(49279)) ||
+        !match(RW->getArgOperand(0), m_SpecificInt(49279)))
+      return Reject("actual-b1-wait-sites");
+    P.PublicationWaits[S] = W;
+    unsigned BeforeRelease = 0, AfterRelease = 0;
+    unsigned End = S == 3 ? Order[P.Join] : Order[P.Stores[6 * (S + 1)]];
+    for (IntrinsicInst *M : P.Math) {
+      if (Order[M] > Order[P.Barriers[3 * S + 1]] && Order[M] < Order[Release])
+        ++BeforeRelease;
+      if (Order[M] > Order[Release] && Order[M] < End)
+        ++AfterRelease;
+      for (unsigned N = 3; N != 6; ++N)
+        if (!match(M->getArgOperand(N), m_Zero()))
+          return Reject("actual-b1-mfma-modifier");
+    }
+    if (BeforeRelease != 60 || AfterRelease != 4)
+      return Reject("actual-b1-register-release");
+    for (unsigned G = 0; G != 6; ++G) {
+      auto *Raw = P.Raw[S * 6 + G];
+      auto *Resource = dyn_cast<IntrinsicInst>(Raw->getArgOperand(0));
+      if (!Resource || Resource->getIntrinsicID() != Intrinsic::amdgcn_make_buffer_rsrc ||
+          Resource->getArgOperand(0)->getType()->getPointerAddressSpace() != 1 ||
+          !match(Resource->getArgOperand(1), m_Zero()) ||
+          !match(Resource->getArgOperand(3), m_SpecificInt(131072)) ||
+          !match(Raw->getArgOperand(2), m_Zero()) || !match(Raw->getArgOperand(3), m_Zero()) ||
+          !Raw->getMetadata(LLVMContext::MD_alias_scope) || !Raw->getMetadata(LLVMContext::MD_noalias))
+        return Reject("actual-b1-raw-resource");
+      unsigned AB = G < 4 ? 0 : 1;
+      Value *Base = Resource->getArgOperand(0);
+      auto *Flat = dyn_cast<LoadInst>(getUnderlyingObject(Base));
+      int64_t Field = 0;
+      if (!Flat || !Flat->getType()->isPointerTy() ||
+          GetPointerBaseWithConstantOffset(Flat->getPointerOperand(), Field, DL) != F.getArg(0) ||
+          Field != (AB ? 96 : 88) || !UI.isUniformAtDef(Base) ||
+          !DT.dominates(cast<Instruction>(Base), P.Raw[0]))
+        return Reject("actual-b1-as1-provenance");
+      Value *AS1 = nullptr;
+      for (User *U : Flat->users())
+        if (auto *Cast = dyn_cast<AddrSpaceCastInst>(U))
+          if (Cast->getDestAddressSpace() == 1)
+            AS1 = Cast;
+      if (!AS1 || DL.isNonIntegralPointerType(AS1->getType()))
+        return Reject("actual-b1-base-representation");
+      if (P.Bases[AB] && P.Bases[AB] != Base)
+        return Reject("actual-b1-inconsistent-base");
+      P.Bases[AB] = Base;
+      P.FlatBases[AB] = Flat;
+      for (unsigned Lane = 0; Lane != 256; ++Lane) {
+        CFGV2ActualB1Eval E(P, DL, Lane);
+        auto Extent = E.get(Resource->getArgOperand(2));
+        auto Offset = E.get(Raw->getArgOperand(1));
+        auto BaseOff = E.pointer(Base, AS1);
+        uint64_t Expected = ((G < 4 ? 4 : 2) * (Lane >> 2) + (G < 4 ? G : G - 4)) * 256 +
+                            16 * (Lane & 3) + 64 * S;
+        if (!Extent || *Extent != APInt(Extent->getBitWidth(), AB ? 32768 : 65536) ||
+            !Offset || Offset->getBitWidth() != 32 || Offset->getZExtValue() != Expected ||
+            !BaseOff || *BaseOff || Expected + 15 >= (AB ? 32768 : 65536))
+          return Reject("actual-b1-extent-or-wrapping-offset");
+        auto Byte = E.pointer(P.Stores[S * 6 + G]->getPointerOperand(),
+                              getUnderlyingObject(P.Stores[S * 6 + G]->getPointerOperand()));
+        uint64_t Row = (G < 4 ? 4 : 2) * (Lane >> 2) + (G < 4 ? G : G - 4);
+        if (!Byte || *Byte != (G < 4 ? 0 : 16384) + ckB128Byte(Row, Lane & 3))
+          return Reject("actual-b1-writer-map");
+      }
+      StoreInst *Store = P.Stores[S * 6 + G];
+      Value *Payload = Store->getValueOperand();
+      if (S == 1) {
+        auto *Phi = dyn_cast<PHINode>(Payload);
+        if (!Phi || Phi->getNumIncomingValues() != 2 || !Phi->hasOneUse() ||
+            Phi->getIncomingValueForBlock(P.Preheader) != Raw ||
+            Phi->getIncomingValueForBlock(P.Body) != P.Raw[18 + G])
+          return Reject("actual-b1-payload-phi");
+        P.Payloads.push_back(Phi);
+      } else if (Payload != Raw)
+        return Reject("actual-b1-payload-source");
+      if (Raw->getNumUses() != (S == 3 ? 2 : 1))
+        return Reject("actual-b1-extra-payload-use");
+      auto *Tile = dyn_cast<GlobalVariable>(getUnderlyingObject(Store->getPointerOperand()));
+      if (!Tile || Tile->getAddressSpace() != 3 || (P.Tile && P.Tile != Tile))
+        return Reject("actual-b1-tile-alias");
+      P.Tile = Tile;
+    }
+    if (Order[P.Stores[6 * S + 5]] >= Order[W])
+      return Reject("actual-b1-publication-window");
+    std::array<LoadInst *, 12> Sites{};
+    for (LoadInst *Read : ArrayRef(P.Reads).slice(S * 12, 12)) {
+      if (Order[Read] <= Order[Publish] || Order[Read] >= Order[P.Barriers[3 * S + 1]])
+        return Reject("actual-b1-reader-lifetime");
+      std::optional<unsigned> Site;
+      for (unsigned Q = 0; Q != 12; ++Q) {
+        bool Match = true;
+        for (unsigned Lane = 0; Lane != 256 && Match; ++Lane) {
+          CFGV2ActualB1Eval E(P, DL, Lane);
+          auto Offset = E.pointer(Read->getPointerOperand(), P.Tile);
+          Match = Offset && *Offset == ckB128ReaderByte(Lane, Q);
+        }
+        if (Match) {
+          if (Site)
+            return Reject("actual-b1-ambiguous-reader");
+          Site = Q;
+        }
+      }
+      if (!Site || Sites[*Site])
+        return Reject("actual-b1-incomplete-reader-map");
+      Sites[*Site] = Read;
+      unsigned Mask = 0;
+      for (User *U : Read->users()) {
+        auto *Extract = dyn_cast<ExtractElementInst>(U);
+        auto *Index = Extract ? dyn_cast<ConstantInt>(Extract->getIndexOperand()) : nullptr;
+        if (!Index || Index->getZExtValue() >= 4 || (Mask & (1U << Index->getZExtValue())))
+          return Reject("actual-b1-extra-reader-use");
+        Mask |= 1U << Index->getZExtValue();
+      }
+      if (Mask != 15)
+        return Reject("actual-b1-incomplete-reader-use");
+    }
+    for (unsigned Q = 0; Q != 12; Q += 2) {
+      if (!DT.dominates(Sites[Q], Sites[Q + 1]))
+        return Reject("actual-b1-pair-order");
+      for (unsigned K = 0; K != 2; ++K)
+        for (User *U : Sites[Q + K]->users()) {
+          auto *Use = cast<Instruction>(U);
+          if (!DT.dominates(Sites[Q], Use) ||
+              Order[Use] <= Order[P.Barriers[3 * S + 1]])
+            return Reject("actual-b1-early-reader-observer");
+        }
+      P.Pairs.push_back({{Sites[Q], Sites[Q + 1]}, S, Q < 8 ? Q / 2 : (Q - 8) / 2, Q >= 8});
+    }
+  }
+  if (!P.Tile || DL.isNonIntegralPointerType(P.Tile->getType()) ||
+      DL.getTypeAllocSize(P.Tile->getValueType()) != 24576 ||
+      P.Tile->getAlign().valueOrOne() < Align(16))
+    return Reject("actual-b1-tile-size");
+  // Specialize only common-prefix scalar values proved constant for every
+  // workitem under the same checked B1 predicate. Do not keep the classic
+  // runtime strides/trip calculation live throughout the direct version.
+  for (Instruction &I : instructions(F)) {
+    if (&I == P.Raw[0])
+      break;
+    if (!I.getType()->isIntegerTy() || !UI.isUniformAtDef(&I) ||
+        !DT.dominates(&I, P.Raw[0]))
+      continue;
+    CFGV2ActualB1Eval First(P, DL, 0);
+    auto Value = First.get(&I);
+    if (!Value)
+      continue;
+    bool Same = true;
+    for (unsigned Lane = 1; Lane != 256 && Same; ++Lane) {
+      CFGV2ActualB1Eval E(P, DL, Lane);
+      Same = E.get(&I) == Value;
+    }
+    if (Same)
+      P.GuardedConstants.push_back({&I, *Value});
+  }
+  return P;
+}
+
+static bool proveCFGV2ActualB1Shuffle(Function &F,
+                                     const CFGV2ActualB1Plan &P) {
+  // Each epoch overwrites every byte that its readers can observe. Therefore
+  // no native-layout GEMM byte can leak across the shared epilogue join.
+  const DataLayout &DL = F.getDataLayout();
+  unsigned Barrier = 0, Stores = 0, Reads = 0;
+  std::array<unsigned, 6144> Writers{}, Readers{};
+  bool Started = false;
+  auto Complete = [&]() {
+    return llvm::count(Writers, 1U) == 4096 &&
+           llvm::count(Readers, 1U) == 4096;
+  };
+  for (Instruction &I : instructions(F)) {
+    if (&I == P.Join)
+      Started = true;
+    if (!Started)
+      continue;
+    if (auto *Call = dyn_cast<CallBase>(&I)) {
+      auto *II = dyn_cast<IntrinsicInst>(Call);
+      if (!II)
+        return false;
+      switch (II->getIntrinsicID()) {
+      case Intrinsic::amdgcn_raw_ptr_buffer_load:
+      case Intrinsic::amdgcn_raw_ptr_buffer_store:
+      case Intrinsic::amdgcn_make_buffer_rsrc:
+      case Intrinsic::amdgcn_s_barrier:
+      case Intrinsic::amdgcn_s_waitcnt:
+      case Intrinsic::amdgcn_sched_barrier:
+      case Intrinsic::amdgcn_s_setprio:
+        break;
+      default:
+        return false;
+      }
+    }
+    if (auto *II = dyn_cast<IntrinsicInst>(&I))
+      if (II->getIntrinsicID() == Intrinsic::amdgcn_s_barrier) {
+        auto *Wait = dyn_cast_or_null<IntrinsicInst>(II->getPrevNode());
+        if (!Wait || Wait->getIntrinsicID() != Intrinsic::amdgcn_s_waitcnt ||
+            !match(Wait->getArgOperand(0), m_SpecificInt(49279)))
+          return false;
+        if (!(Barrier & 1)) {
+          if (Barrier && !Complete())
+            return false;
+          Writers.fill(0);
+          Readers.fill(0);
+        } else if (llvm::count(Writers, 1U) != 4096)
+          return false;
+        ++Barrier;
+      }
+    Value *Pointer = nullptr;
+    bool Write = false;
+    uint64_t Bytes = 0;
+    if (auto *S = dyn_cast<StoreInst>(&I)) {
+      if (S->getPointerAddressSpace() == 3) {
+        if (!S->isSimple() || !S->getValueOperand()->getType()->isIntegerTy(32))
+          return false;
+        Pointer = S->getPointerOperand();
+        Write = true;
+        Bytes = 4;
+        ++Stores;
+      }
+    } else if (auto *L = dyn_cast<LoadInst>(&I)) {
+      if (L->getPointerAddressSpace() == 3) {
+        if (!L->isSimple())
+          return false;
+        Pointer = L->getPointerOperand();
+        Bytes = DL.getTypeStoreSize(L->getType()).getFixedValue();
+        if (Bytes != 4 && Bytes != 8)
+          return false;
+        ++Reads;
+      }
+    }
+    if (!Pointer)
+      continue;
+    if (!Barrier || Write != bool(Barrier & 1))
+      return false;
+    for (unsigned Lane = 0; Lane != 256; ++Lane) {
+      CFGV2ActualB1Eval E(P, DL, Lane);
+      auto Off = E.pointer(Pointer, P.Tile);
+      if (!Off || *Off < 0 || uint64_t(*Off) + Bytes > 24576 || *Off % 4)
+        return false;
+      for (unsigned Byte = 0; Byte != Bytes; Byte += 4) {
+        unsigned Word = (*Off + Byte) / 4;
+        if (Write) {
+          if (++Writers[Word] != 1)
+            return false;
+        } else if (Writers[Word] != 1 || ++Readers[Word] != 1)
+          return false;
+      }
+    }
+  }
+  return Barrier == 16 && Stores == 128 && Reads == 71 && Complete();
+}
+
+static bool proveCFGV2ActualB1Transport(const CFGV2ActualB1Plan &P) {
+  auto Layout = DirectLDSLayout::create("gfx90a", 64, 16);
+  if (!Layout)
+    return false;
+  std::array<int, 6144> Native;
+  Native.fill(-1);
+  for (unsigned G = 0; G != 6; ++G)
+    for (unsigned T = 0; T != 256; ++T)
+      for (unsigned J = 0; J != 4; ++J) {
+        unsigned Offset = G * 4096 + (T / 64) * Layout->getFootprintBytes() +
+                          *Layout->getByteOffset(T % 64, J);
+        if (Offset % 4 || Offset >= 24576 || Native[Offset / 4] != -1)
+          return false;
+        Native[Offset / 4] = (G * 256 + T) * 4 + J;
+      }
+  if (is_contained(Native, -1))
+    return false;
+  for (const auto &Pair : P.Pairs)
+    for (unsigned T = 0; T != 256; ++T) {
+      unsigned Q = Pair.IsB ? 8 + 2 * Pair.Repeat : 2 * Pair.Repeat;
+      unsigned Off = ckB128ReaderByte(T, Q) - (Pair.IsB ? 16384 : 0);
+      unsigned HalfRow = Off >> 7;
+      unsigned KLayer = ((Off >> 4) & 7) ^ (HalfRow & 7);
+      unsigned Row = 2 * HalfRow + (KLayer & 1), K0 = KLayer >> 1;
+      unsigned Producer = 4 * (Row >> (Pair.IsB ? 1 : 2)) + K0;
+      unsigned Group = (Pair.IsB ? 4 : 0) + (Row & (Pair.IsB ? 1 : 3));
+      std::array<unsigned, 4> Planes{};
+      for (unsigned J = 0; J != 4; ++J) {
+        unsigned Plane = Group * 4096 + (Producer >> 6) * Layout->getFootprintBytes() +
+                         ((Producer >> 2) & 15) * *Layout->getByteOffset(4, 0) +
+                         *Layout->getByteOffset(0, J);
+        if (Plane % 16 || Plane + 15 >= 24576)
+          return false;
+        Planes[J] = Plane;
+        for (unsigned U = 0; U != 4; ++U)
+          if (Native[(Plane + 4 * U) / 4] != int((Group * 256 + (Producer & ~3U) + U) * 4 + J))
+            return false;
+        for (unsigned K = 0; K != 2; ++K) {
+          unsigned Source = Producer + K;
+          unsigned Old = ckB128ReaderByte(T, Q + K) + 4 * J;
+          unsigned OldRow = (Group < 4 ? 4 : 2) * (Source >> 2) + (Group < 4 ? Group : Group - 4);
+          if (Old != (Group < 4 ? 0 : 16384) + ckB128Byte(OldRow, Source & 3) + 4 * J ||
+              Native[(Plane + 4 * ((K0 & 2) + K)) / 4] != int((Group * 256 + Source) * 4 + J))
+            return false;
+        }
+      }
+      for (unsigned J = 0; J != 4; ++J)
+        for (unsigned K = J + 1; K != 4; ++K)
+          if (Planes[J] == Planes[K])
+            return false;
+    }
+  return true;
+}
+
+static void applyCFGV2ActualB1(Function &F, const CFGV2ActualB1Plan &P) {
+  // Every fallible proof precedes this commit point. Scope declarations are
+  // before the split and dominate both versions; their metadata stays intact.
+  BasicBlock *Prefix = P.Preheader;
+  BasicBlock *Classic = Prefix->splitBasicBlock(P.Raw[0], "ck.b1.classic.prefetch");
+  BasicBlock *Epilogue = P.Drain->splitBasicBlock(P.Join, "ck.b1.epilogue");
+  ValueToValueMapTy Map;
+  for (const auto &[I, Value] : P.GuardedConstants)
+    Map[I] = ConstantInt::get(F.getContext(), Value);
+  SmallVector<BasicBlock *, 3> Old{Classic, P.Body, P.Drain}, Fast;
+  for (BasicBlock *BB : Old) {
+    BasicBlock *Clone = CloneBasicBlock(BB, Map, ".b1.direct", &F);
+    Map[BB] = Clone;
+    Fast.push_back(Clone);
+  }
+  for (BasicBlock *BB : Fast)
+    for (Instruction &I : *BB)
+      RemapInstruction(&I, Map, RF_IgnoreMissingLocals | RF_NoModuleLevelChanges);
+  for (Instruction *I : P.Escapes) {
+    SmallVector<Use *, 8> Uses;
+    for (Use &U : I->uses())
+      if (auto *User = dyn_cast<Instruction>(U.getUser()))
+        if (User->getParent() == Epilogue)
+          Uses.push_back(&U);
+    auto *Phi = PHINode::Create(I->getType(), 2, "ck.b1.result", Epilogue->begin());
+    Phi->addIncoming(I, P.Drain);
+    Phi->addIncoming(cast<Value>(Map.lookup(I)), Fast[2]);
+    for (Use *U : Uses)
+      U->set(Phi);
+  }
+  auto Mapped = [&](Value *V) -> Value * {
+    auto It = Map.find(V);
+    return It == Map.end() ? V : static_cast<Value *>(It->second);
+  };
+  IRBuilder<> Guard(Prefix->getTerminator());
+  Value *OK = Guard.getTrue();
+  auto Check = [&](Value *Condition) { OK = Guard.CreateAnd(OK, Condition); };
+  for (LoadInst *L : P.Fields) {
+    Value *Defined = Guard.CreateFreeze(L);
+    Check(Guard.CreateICmpEQ(Defined, ConstantInt::get(F.getContext(), P.Known.lookup(L))));
+  }
+  // Existing freezes are independent choices for poison/undef input bytes.
+  // Bind their actual SSA choices as well as the raw record fields; a new
+  // freeze of a load is not evidence for an earlier freeze's chosen value.
+  for (const auto &[I, Value] : P.GuardedConstants)
+    if (isa<FreezeInst>(I))
+      Check(Guard.CreateICmpEQ(I, ConstantInt::get(F.getContext(), Value)));
+  for (unsigned AB = 0; AB != 2; ++AB) {
+    Value *Bits = Guard.CreatePtrToInt(Guard.CreateFreeze(P.FlatBases[AB]), Guard.getInt64Ty());
+    Check(Guard.CreateICmpEQ(Guard.CreateAnd(Bits, Guard.getInt64(15)), Guard.getInt64(0)));
+    Check(Guard.CreateICmpULE(Bits, Guard.getInt64((1ULL << 48) - (AB ? 32768 : 65536))));
+  }
+  auto *Dispatch = Intrinsic::getOrInsertDeclaration(F.getParent(), Intrinsic::amdgcn_dispatch_ptr);
+  Value *Packet = Guard.CreateCall(Dispatch, {}, "ck.b1.packet");
+  SmallVector<Value *, 5> Words;
+  for (unsigned Byte : {4U, 8U, 12U, 16U, 20U})
+    Words.push_back(Guard.CreateAlignedLoad(Guard.getInt32Ty(),
+        Guard.CreateGEP(Guard.getInt8Ty(), Packet, Guard.getInt64(Byte)), Align(4)));
+  Check(Guard.CreateICmpEQ(Words[0], Guard.getInt32(65792)));
+  Check(Guard.CreateICmpEQ(Guard.CreateAnd(Words[1], Guard.getInt32(65535)), Guard.getInt32(1)));
+  for (unsigned N = 2; N != 5; ++N)
+    Check(Guard.CreateICmpEQ(Words[N], Guard.getInt32(N == 2 ? 256 : 1)));
+  // The packet domain implies group IDs zero. Keep explicit ID checks to bind
+  // the original source expressions used by this conditional proof.
+  for (Instruction &I : instructions(F))
+    if (auto *II = dyn_cast<IntrinsicInst>(&I))
+      if ((II->getIntrinsicID() == Intrinsic::amdgcn_workgroup_id_x ||
+           II->getIntrinsicID() == Intrinsic::amdgcn_workgroup_id_z) &&
+          II->getParent() == &F.getEntryBlock())
+        Check(Guard.CreateICmpEQ(Guard.CreateFreeze(II), Guard.getInt32(0)));
+  Prefix->getTerminator()->eraseFromParent();
+  CondBrInst::Create(OK, Fast[0], Classic, Prefix);
+  F.removeFnAttr("amdgpu-no-dispatch-ptr");
+  F.addFnAttr("amdgpu-waves-per-eu", "2,2");
+  auto *Direct = Intrinsic::getOrInsertDeclaration(F.getParent(), Intrinsic::amdgcn_global_load_lds_base);
+  auto Layout = *DirectLDSLayout::create("gfx90a", 64, 16);
+  Value *TID = nullptr;
+  for (Instruction &I : instructions(F))
+    if (auto *II = dyn_cast<IntrinsicInst>(&I))
+      if (II->getIntrinsicID() == Intrinsic::amdgcn_workitem_id_x && II->getParent() == Prefix)
+        TID = II;
+  assert(TID && "preflight established the dominating original thread ID");
+  SmallVector<CFGV2B128Pair, 24> Pairs;
+  for (auto Pair : P.Pairs) {
+    for (auto &Read : Pair.Reads)
+      Read = cast<LoadInst>(Mapped(Read));
+    Pairs.push_back(Pair);
+  }
+  for (unsigned S = 0; S != 4; ++S) {
+    auto *Wait = cast<IntrinsicInst>(Mapped(P.PublicationWaits[S]));
+    Wait->setArgOperand(0, ConstantInt::get(Wait->getArgOperand(0)->getType(), 112));
+    IRBuilder<> B(cast<Instruction>(Mapped(P.Stores[S * 6])));
+    for (unsigned G = 0; G != 6; ++G) {
+      // The complete original i32 expression was proved lane-by-lane above.
+      // Rematerialize that same non-wrapping B1 offset here, instead of
+      // carrying the classic loop's dynamic stride/cursor SSA into this path.
+      Value *Row = B.CreateAdd(B.CreateMul(B.CreateLShr(TID, 2),
+                                           B.getInt32(G < 4 ? 4 : 2)),
+                                B.getInt32(G < 4 ? G : G - 4));
+      Value *Offset = B.CreateAdd(B.CreateMul(Row, B.getInt32(256)),
+          B.CreateAdd(B.CreateMul(B.CreateAnd(TID, B.getInt32(3)),
+                                   B.getInt32(16)), B.getInt32(64 * S)));
+      Value *Wave = B.CreateUDiv(TID, B.getInt32(64));
+      Value *LDSOffset = B.CreateAdd(B.CreateMul(Wave, B.getInt32(Layout.getFootprintBytes())), B.getInt32(4096 * G));
+      Value *Scalar = B.CreateIntrinsic(Intrinsic::amdgcn_readfirstlane, {B.getInt32Ty()}, {LDSOffset});
+      Value *Dst = B.CreateGEP(B.getInt8Ty(), P.Tile, Scalar);
+      // Never copy global-only alias metadata to this mixed read/write call.
+      B.CreateCall(Direct, {Mapped(P.Bases[G < 4 ? 0 : 1]), Offset, Dst,
+                            B.getInt32(16), B.getInt32(0)});
+    }
+  }
+  remapCFGV2B128Pairs(P.Tile, Pairs);
+  for (const auto &Pair : Pairs)
+    for (LoadInst *Read : Pair.Reads)
+      Read->eraseFromParent();
+  for (StoreInst *Store : P.Stores)
+    cast<Instruction>(Mapped(Store))->eraseFromParent();
+  for (PHINode *Phi : P.Payloads)
+    cast<Instruction>(Mapped(Phi))->eraseFromParent();
+  for (IntrinsicInst *Raw : P.Raw)
+    cast<Instruction>(Mapped(Raw))->eraseFromParent();
+}
+
+// Compute the prospective budget without changing the original module,
+// function, attributes, declarations, or metadata on a rejected transaction.
+static bool checkCFGV2ActualB1Resources(Function &F, const GCNSubtarget &ST,
+                                       StringRef &Reason) {
+  const auto Group = ST.getFlatWorkGroupSizes(F);
+  auto LDS = F.getFnAttribute("amdgpu-lds-size");
+  auto Waves = F.getFnAttribute("amdgpu-waves-per-eu");
+  if (!Waves.isStringAttribute() || Waves.getValueAsString() != "2" ||
+      !LDS.isStringAttribute() || LDS.getValueAsString() != "24576" ||
+      Group != std::pair(1U, 256U)) {
+    Reason = "actual-b1-original-occupancy-contract";
+    return false;
+  }
+  auto Requested = AMDGPU::getIntegerPairAttribute(
+      F, "amdgpu-waves-per-eu", {1, ST.getMaxWavesPerEU()}, true);
+  auto NonRegister = ST.getOccupancyWithWorkGroupSizes(24576, Group);
+  auto Effective = ST.getWavesPerEU(Group, 24576, F);
+  errs() << "AMDGPU-DIRECT-LDS-ACTUAL-B1-ORIGINAL-RESOURCE {\"function\":\""
+         << F.getName() << "\",\"workgroup_min\":" << Group.first
+         << ",\"workgroup_max\":" << Group.second << ",\"lds_bytes\":24576,"
+         << "\"requested_min\":" << Requested.first << ",\"requested_max\":"
+         << Requested.second << ",\"nonregister_min\":" << NonRegister.first
+         << ",\"nonregister_max\":" << NonRegister.second
+         << ",\"effective_min\":" << Effective.first << ",\"effective_max\":"
+         << Effective.second << "}\n";
+  if (Effective != std::pair(2U, 2U)) {
+    Reason = "actual-b1-original-request-not-exact-two";
+    return false;
+  }
+  Module Private("ck.b1.resource", F.getContext());
+  Private.setDataLayout(F.getDataLayout());
+  Private.setTargetTriple(F.getParent()->getTargetTriple());
+  Function *View = Function::Create(F.getFunctionType(), GlobalValue::ExternalLinkage,
+                                    "ck.b1.resource", Private);
+  View->copyAttributesFrom(&F);
+  View->setVisibility(GlobalValue::DefaultVisibility);
+  View->setLinkage(GlobalValue::PrivateLinkage);
+  View->setComdat(nullptr);
+  View->setCallingConv(F.getCallingConv());
+  View->removeFnAttr("amdgpu-no-dispatch-ptr");
+  View->addFnAttr("amdgpu-waves-per-eu", "2,2");
+  ValueToValueMapTy Map;
+  for (auto [OldArg, NewArg] : zip(F.args(), View->args()))
+    Map[&OldArg] = &NewArg;
+  SmallVector<BasicBlock *, 12> Blocks;
+  for (BasicBlock &BB : F) {
+    BasicBlock *Clone = CloneBasicBlock(&BB, Map, ".resource", View);
+    Map[&BB] = Clone;
+    Blocks.push_back(Clone);
+  }
+  for (BasicBlock *BB : Blocks)
+    for (Instruction &I : *BB)
+      RemapInstruction(&I, Map, RF_IgnoreMissingLocals | RF_NoModuleLevelChanges);
+  const auto Fresh = checkCFGV2Resources(*View, ST);
+  errs() << "AMDGPU-DIRECT-LDS-ACTUAL-B1-PROSPECTIVE-RESOURCE {\"accepted\":"
+         << (Fresh.Accepted ? "true" : "false") << ",\"reason\":\"" << Fresh.Reason
+         << "\",\"sgpr_budget\":" << Fresh.Facts.SGPRBudget.value_or(0)
+         << ",\"vector_budget\":" << Fresh.Facts.VectorBudget.value_or(0) << "}\n";
+  if (!Fresh.Accepted)
+    Reason = Fresh.Reason;
+  return Fresh.Accepted;
+}
+
+static bool runCFGV2ActualB1(Function &F, UniformityInfo &UI, DominatorTree &DT,
+                            const GCNSubtarget &ST, bool DAG) {
+  StringRef Reason;
+  auto Plan = buildCFGV2ActualB1Plan(F, UI, DT, ST, DAG, Reason);
+  if (Plan && !proveCFGV2ActualB1Transport(*Plan)) {
+    Reason = "actual-b1-transport-footprint";
+    Plan.reset();
+  }
+  if (Plan && !proveCFGV2ActualB1Shuffle(F, *Plan)) {
+    Reason = "actual-b1-shuffle-handoff";
+    Plan.reset();
+  }
+  bool Selected = false;
+  if (Plan) {
+    bool Resources = checkCFGV2ActualB1Resources(F, ST, Reason);
+    DirectLDSRegionCostFacts Unknown;
+    auto Cost = evaluateDirectLDSRegionCost(Unknown);
+    Selected = Resources && allowsDirectLDSUnknownCostExperiment(
+        DirectLDSCFGV2Atomic, DirectLDSCFGV2AllowUnknownCost, Cost.Reason);
+    if (Resources && !Selected)
+      Reason = "actual-b1-unknown-cost-needs-override";
+  }
+  if (Selected)
+    applyCFGV2ActualB1(F, *Plan);
+  errs() << "AMDGPU-DIRECT-LDS-ACTUAL-B1 {\"function\":\"" << F.getName()
+         << "\",\"legal\":" << (Plan ? "true" : "false")
+         << ",\"reason\":\"" << Reason << "\",\"ir_changed\":"
+         << (Selected ? "true" : "false")
+         << ",\"producers\":" << (Plan ? 24 : 0)
+         << ",\"pairs\":" << (Plan ? 24 : 0)
+         << ",\"cost_status\":\"unknown\",\"final_resources\":\"unproved\"}\n";
+  return Selected;
 }
 
 static bool runCFGV2B128(Function &F, ScalarEvolution &SE, UniformityInfo &UI,
@@ -2590,6 +3460,11 @@ static bool runCFGV2Publication(Function &F, ScalarEvolution &SE,
                                 UniformityInfo &UI, DominatorTree &DT,
                                 PostDominatorTree &PDT, AAResults &AA,
                                 const GCNSubtarget &ST, bool LoopBackend) {
+  for (Instruction &I : instructions(F))
+    if (auto *II = dyn_cast<IntrinsicInst>(&I))
+      if (II->getIntrinsicID() == Intrinsic::amdgcn_raw_ptr_buffer_load &&
+          II->getType() == FixedVectorType::get(Type::getInt32Ty(F.getContext()), 4))
+        return runCFGV2ActualB1(F, UI, DT, ST, LoopBackend);
   for (Instruction &I : instructions(F))
     if (auto *II = dyn_cast<IntrinsicInst>(&I))
       if (II->getIntrinsicID() == Intrinsic::amdgcn_mfma_i32_32x32x8i8)
@@ -3181,9 +4056,7 @@ AMDGPUCFGV2PublicationPass::run(Function &F, FunctionAnalysisManager &FAM) {
               !TM.Options.EnableGlobalISel &&
               getCGPassBuilderOption().EnableGlobalISelOption !=
                   cl::boolOrDefault::BOU_TRUE)) {
-    PreservedAnalyses PA;
-    PA.preserveSet<CFGAnalyses>();
-    return PA;
+    return PreservedAnalyses::none();
   }
   return PreservedAnalyses::all();
 }
