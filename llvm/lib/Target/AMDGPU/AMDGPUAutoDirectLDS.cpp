@@ -42,6 +42,7 @@
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Target/CGPassBuilderOption.h"
 #include <array>
 
 using namespace llvm;
@@ -112,7 +113,8 @@ struct Candidate {
 
 static std::optional<int64_t> evalInt(Value *V, unsigned Lane,
                                       Value *Scalar = nullptr,
-                                      int64_t ScalarValue = 0) {
+                                      int64_t ScalarValue = 0,
+                                      bool AllowLoopU24 = false) {
   if (V == Scalar)
     return ScalarValue;
   if (auto *C = dyn_cast<ConstantInt>(V))
@@ -121,6 +123,14 @@ static std::optional<int64_t> evalInt(Value *V, unsigned Lane,
   if (auto *II = dyn_cast<IntrinsicInst>(V)) {
     if (II->getIntrinsicID() == Intrinsic::amdgcn_workitem_id_x)
       return Lane;
+    if (AllowLoopU24 && II->getIntrinsicID() == Intrinsic::amdgcn_mul_u24) {
+      auto A = evalInt(II->getArgOperand(0), Lane, Scalar, ScalarValue, true);
+      auto B = evalInt(II->getArgOperand(1), Lane, Scalar, ScalarValue, true);
+      if (A && B)
+        return ((APInt(32, uint64_t(*A)) & APInt(32, 0xffffff)) *
+                (APInt(32, uint64_t(*B)) & APInt(32, 0xffffff)))
+            .getSExtValue();
+    }
     return std::nullopt;
   }
   auto *I = dyn_cast<Instruction>(V);
@@ -129,7 +139,8 @@ static std::optional<int64_t> evalInt(Value *V, unsigned Lane,
   if (auto *Cast = dyn_cast<CastInst>(I)) {
     if (!Cast->getSrcTy()->isIntegerTy() || !Cast->getDestTy()->isIntegerTy())
       return std::nullopt;
-    auto X = evalInt(Cast->getOperand(0), Lane, Scalar, ScalarValue);
+    auto X =
+        evalInt(Cast->getOperand(0), Lane, Scalar, ScalarValue, AllowLoopU24);
     unsigned Src = Cast->getSrcTy()->getIntegerBitWidth();
     unsigned Dst = Cast->getDestTy()->getIntegerBitWidth();
     if (!X || Src > 64 || Dst > 64)
@@ -147,8 +158,10 @@ static std::optional<int64_t> evalInt(Value *V, unsigned Lane,
     if (!BO->getType()->isIntegerTy() ||
         BO->getType()->getIntegerBitWidth() > 64)
       return std::nullopt;
-    auto A = evalInt(BO->getOperand(0), Lane, Scalar, ScalarValue);
-    auto B = evalInt(BO->getOperand(1), Lane, Scalar, ScalarValue);
+    auto A =
+        evalInt(BO->getOperand(0), Lane, Scalar, ScalarValue, AllowLoopU24);
+    auto B =
+        evalInt(BO->getOperand(1), Lane, Scalar, ScalarValue, AllowLoopU24);
     if (!A || !B)
       return std::nullopt;
     // Enumerate LLVM bitvectors, not overflowing host signed arithmetic.
@@ -182,18 +195,17 @@ static std::optional<int64_t> evalInt(Value *V, unsigned Lane,
   return std::nullopt;
 }
 
-static std::optional<int64_t> evalPointerOffset(Value *Ptr, const Value *Base,
-                                                unsigned Lane,
-                                                const DataLayout &DL,
-                                                Value *Scalar = nullptr,
-                                                int64_t ScalarValue = 0) {
+static std::optional<int64_t>
+evalPointerOffset(Value *Ptr, const Value *Base, unsigned Lane,
+                  const DataLayout &DL, Value *Scalar = nullptr,
+                  int64_t ScalarValue = 0, bool AllowLoopU24 = false) {
   if (Ptr == Base)
     return 0;
   auto *GEP = dyn_cast<GEPOperator>(Ptr);
   if (!GEP)
     return std::nullopt;
   auto Result = evalPointerOffset(GEP->getPointerOperand(), Base, Lane, DL,
-                                  Scalar, ScalarValue);
+                                  Scalar, ScalarValue, AllowLoopU24);
   if (!Result)
     return std::nullopt;
   unsigned Bits = DL.getIndexSizeInBits(GEP->getPointerAddressSpace());
@@ -210,7 +222,7 @@ static std::optional<int64_t> evalPointerOffset(Value *Ptr, const Value *Base,
           Bits, DL.getStructLayout(ST)->getElementOffset(CI->getZExtValue()),
           false, true);
     } else {
-      auto N = evalInt(Index, Lane, Scalar, ScalarValue);
+      auto N = evalInt(Index, Lane, Scalar, ScalarValue, AllowLoopU24);
       if (!N)
         return std::nullopt;
       TypeSize Size = DL.getTypeAllocSize(GTI.getIndexedType());
@@ -1180,6 +1192,8 @@ struct CFGV2PublicationPlan {
   SmallVector<CFGV2PublicationProducer, 24> Producers;
   SmallVector<CFGV2PublicationStage, 4> Stages;
   DenseMap<const Instruction *, unsigned> Ordinal;
+  bool Repeated = false;
+  SmallVector<PHINode *, 6> PayloadPhis;
 };
 
 // Check the full write-publication interval, not only delayed source reads.
@@ -1551,7 +1565,7 @@ reportCFGV2ResourceCost(Function &F, const CFGV2PublicationPlan *Plan,
       Plan ? checkCFGV2Resources(F, ST) : CFGV2ResourceDecision();
   DirectLDSRegionCostFacts Facts;
   uint64_t PayloadPeak = 0;
-  if (Plan) {
+  if (Plan && !Plan->Repeated) {
     auto Set = [&](DirectLDSRegionCostTerm T, uint64_t N) {
       Facts.Instructions[unsigned(T)] = N;
     };
@@ -1621,8 +1635,11 @@ reportCFGV2ResourceCost(Function &F, const CFGV2PublicationPlan *Plan,
          << "\",\"cost_reason\":\""
          << (Plan ? getDirectLDSProfitReasonName(Cost.Reason)
                   : "publication-plan-unavailable")
-         << "\",\"cost_units\":\"whole-finite-region-instructions-per-wave\","
-            "\"instruction_bounds\":{";
+         << "\",\"cost_units\":\""
+         << (Plan && Plan->Repeated
+                 ? "whole-dynamic-loop-instructions-per-wave"
+                 : "whole-finite-region-instructions-per-wave")
+         << "\",\"instruction_bounds\":{";
   for (unsigned I = 0; I != DirectLDSRegionCostTermCount; ++I)
     Fact(getDirectLDSRegionCostTermName(DirectLDSRegionCostTerm(I)),
          Facts.Instructions[I], I != 0);
@@ -1638,18 +1655,18 @@ reportCFGV2ResourceCost(Function &F, const CFGV2PublicationPlan *Plan,
              << '\"';
     }
   errs() << "],\"known_removed_lower_bound\":";
-  if (Plan)
+  if (Plan && !Plan->Repeated)
     errs() << Plan->Producers.size() * 2;
   else
     errs() << "null";
   errs() << ",\"known_added_upper_subtotal\":";
-  if (Plan)
+  if (Plan && !Plan->Repeated)
     errs() << Plan->Producers.size() * 2;
   else
     errs() << "null";
   errs() << ",\"saving_lower_bound\":null,"
             "\"prefetch_performance\":\"unpriced\",\"payload_peak_ir_dwords\":";
-  if (Plan)
+  if (Plan && !Plan->Repeated)
     errs() << PayloadPeak;
   else
     errs() << "null";
@@ -1753,6 +1770,26 @@ static bool canExpandCFGV2Address(const SCEV *S) {
         return false;
     return true;
   }
+  return false;
+}
+
+static bool isCFGV2AddressAvailableAt(const SCEV *S, Instruction *At,
+                                      DominatorTree &DT) {
+  if (auto *U = dyn_cast<SCEVUnknown>(S)) {
+    auto *I = dyn_cast<Instruction>(U->getValue());
+    return !I || DT.dominates(I, At);
+  }
+  if (isa<SCEVConstant>(S))
+    return true;
+  if (auto *C = dyn_cast<SCEVIntegralCastExpr>(S))
+    return isCFGV2AddressAvailableAt(C->getOperand(), At, DT);
+  if (auto *D = dyn_cast<SCEVUDivExpr>(S))
+    return isCFGV2AddressAvailableAt(D->getLHS(), At, DT) &&
+           isCFGV2AddressAvailableAt(D->getRHS(), At, DT);
+  if (isa<SCEVAddExpr, SCEVMulExpr>(S))
+    return llvm::all_of(cast<SCEVNAryExpr>(S)->operands(), [&](const SCEV *Op) {
+      return isCFGV2AddressAvailableAt(Op, At, DT);
+    });
   return false;
 }
 
@@ -1885,15 +1922,137 @@ static unsigned ckB128ReaderByte(unsigned T, unsigned Site) {
   return (IsB ? 16384 : 0) + ckB128Byte(Row, 2 * (Lane >> 5) + Site % 2);
 }
 
+// One actual CK Interwave-v2 Full-tail loop. IV counts K64 stages (step two),
+// not body executions. The guard bounds body executions to [1,64].
+struct CFGV2B128Loop {
+  BasicBlock *Preheader = nullptr, *Body = nullptr, *Drain = nullptr;
+  PHINode *IV = nullptr;
+};
+
+static std::optional<CFGV2B128Loop> proveCFGV2B128Loop(Function &F,
+                                                       UniformityInfo &UI,
+                                                       DominatorTree &DT,
+                                                       PostDominatorTree &PDT) {
+  if (F.size() != 5)
+    return std::nullopt;
+  auto *Guard = dyn_cast<CondBrInst>(F.getEntryBlock().getTerminator());
+  if (!Guard)
+    return std::nullopt;
+  BasicBlock *Return = Guard->getSuccessor(0);
+  BasicBlock *Preheader = Guard->getSuccessor(1);
+  if (Return->size() != 1 || !isa<ReturnInst>(Return->getTerminator()))
+    return std::nullopt;
+  auto *Enter = dyn_cast<UncondBrInst>(Preheader->getTerminator());
+  if (!Enter || !Preheader->getSinglePredecessor() ||
+      Preheader->getSinglePredecessor() != &F.getEntryBlock())
+    return std::nullopt;
+  BasicBlock *Body = Enter->getSuccessor(0);
+  auto *Latch = dyn_cast<CondBrInst>(Body->getTerminator());
+  if (!Latch || Latch->getSuccessor(0) != Body || pred_size(Body) != 2)
+    return std::nullopt;
+  BasicBlock *Drain = Latch->getSuccessor(1);
+  auto *Leave = dyn_cast<UncondBrInst>(Drain->getTerminator());
+  if (!Leave || Leave->getSuccessor(0) != Return ||
+      Drain->getSinglePredecessor() != Body || pred_size(Return) != 2 ||
+      !DT.dominates(Preheader, Body) || !DT.dominates(Body, Drain) ||
+      !PDT.dominates(Drain, Body) || !PDT.dominates(Return, &F.getEntryBlock()))
+    return std::nullopt;
+  auto *Cmp = dyn_cast<ICmpInst>(Latch->getCondition());
+  if (!Cmp || Cmp->getPredicate() != ICmpInst::ICMP_ULT)
+    return std::nullopt;
+  Value *IVValue = nullptr, *Trip = nullptr;
+  if (!match(Cmp->getOperand(0), m_Add(m_Value(IVValue), m_SpecificInt(2))) ||
+      !match(Cmp->getOperand(1), m_Shl(m_Value(Trip), m_SpecificInt(1))))
+    return std::nullopt;
+  auto *IV = dyn_cast<PHINode>(IVValue);
+  auto *TripArg = dyn_cast<Argument>(Trip);
+  if (!IV || IV->getParent() != Body || !IV->getType()->isIntegerTy(64) ||
+      IV->getNumIncomingValues() != 2 || !TripArg ||
+      !TripArg->getType()->isIntegerTy(64) || !UI.isUniformAtDef(IV) ||
+      !UI.isUniformAtDef(Trip) ||
+      !match(IV->getIncomingValueForBlock(Preheader), m_Zero()) ||
+      IV->getIncomingValueForBlock(Body) != Cmp->getOperand(0))
+    return std::nullopt;
+  auto *GCmp = dyn_cast<ICmpInst>(Guard->getCondition());
+  ConstantInt *Bias = nullptr, *Bound = nullptr;
+  if (!GCmp ||
+      !match(GCmp->getOperand(0),
+             m_Add(m_Specific(Trip), m_ConstantInt(Bias))) ||
+      !(Bound = dyn_cast<ConstantInt>(GCmp->getOperand(1))))
+    return std::nullopt;
+  auto Allowed = ConstantRange::makeExactICmpRegion(GCmp->getInversePredicate(),
+                                                    Bound->getValue())
+                     .subtract(Bias->getValue());
+  if (Allowed != ConstantRange(APInt(64, 1), APInt(64, 65)))
+    return std::nullopt;
+  // No new no-wrap claim: the actual guarded IV is 0,2,...,2*T; T<=64.
+  // Thus both the latch and all stage displacements are exact in i64.
+  return CFGV2B128Loop{Preheader, Body, Drain, IV};
+}
+
+// Keep a dominating original uniform pointer as an SSA value. In particular,
+// do not expand its AddRec outside the iteration that defines that pointer.
+static std::optional<CFGV2AddressProof>
+proveCFGV2B128LoopAddress(LoadInst &L, ScalarEvolution &SE, UniformityInfo &UI,
+                          DominatorTree &DT, StringRef &Reason) {
+  if (auto P = proveCFGV2Address(L, SE, UI, DT, Reason))
+    return P;
+  const DataLayout &DL = L.getDataLayout();
+  if (L.getPointerAddressSpace() != 1 || DL.getIndexSizeInBits(1) != 64 ||
+      DL.isNonIntegralPointerType(L.getPointerOperandType()))
+    return std::nullopt;
+  for (Value *V = L.getPointerOperand();
+       auto *G = dyn_cast<GetElementPtrInst>(V); V = G->getPointerOperand()) {
+    if (!UI.isUniformAtDef(G) || !DT.dominates(G, &L))
+      continue;
+    const SCEV *Offset =
+        SE.getMinusSCEV(SE.getSCEV(L.getPointerOperand()), SE.getSCEV(G));
+    if (!Offset->getType()->isIntegerTy(64) ||
+        !isAvailableUniformSCEV(Offset, L, UI, DT, false) ||
+        !SE.getMinusSCEV(SE.getSCEV(L.getPointerOperand()),
+                         SE.getAddExpr(SE.getSCEV(G), Offset))
+             ->isZero() ||
+        L.getAlign() < Align(16))
+      continue;
+    uint64_t Min = UINT64_MAX, Max = 0;
+    bool Exact = true;
+    // The evaluator has no scalar substitution here. Only supported lane
+    // expressions and constants can succeed. It cannot sample an IV or an
+    // arbitrary argument. Each GEP uses the actual address-space index width.
+    for (unsigned T = 0; T != 256; ++T) {
+      auto Byte =
+          evalPointerOffset(L.getPointerOperand(), G, T, DL, nullptr, 0, true);
+      if (!Byte || *Byte < 0 || uint64_t(*Byte) > UINT32_MAX - 15ULL ||
+          *Byte % 16) {
+        Exact = false;
+        break;
+      }
+      Min = std::min(Min, uint64_t(*Byte));
+      Max = std::max(Max, uint64_t(*Byte));
+    }
+    if (Exact)
+      return CFGV2AddressProof{SE.getUnknown(G), Offset, Min, Max};
+  }
+  return std::nullopt;
+}
+
 static std::optional<CFGV2B128Plan>
 buildCFGV2B128Plan(Function &F, ScalarEvolution &SE, UniformityInfo &UI,
-                   DominatorTree &DT, AAResults &AA, const GCNSubtarget &ST,
+                   DominatorTree &DT, PostDominatorTree &PDT, AAResults &AA,
+                   const GCNSubtarget &ST, bool LoopBackend,
                    StringRef &Reason) {
   auto Reject = [&](StringRef R) -> std::optional<CFGV2B128Plan> {
     Reason = R;
     return std::nullopt;
   };
-  if (F.size() != 1 || ST.getCPU() != "gfx90a" || ST.getWavefrontSize() != 64 ||
+  const bool Repeated = F.size() != 1;
+  if (Repeated && !LoopBackend)
+    return Reject("unsupported-b128-loop-backend");
+  const auto Loop = Repeated ? proveCFGV2B128Loop(F, UI, DT, PDT)
+                             : std::optional<CFGV2B128Loop>();
+  if (Repeated && !Loop)
+    return Reject("unsupported-b128-loop-form");
+  if (ST.getCPU() != "gfx90a" || ST.getWavefrontSize() != 64 ||
       AMDGPU::getIntegerPairAttribute(F, "amdgpu-flat-work-group-size", {0, 0},
                                       true)
               .second != 256)
@@ -1902,6 +2061,7 @@ buildCFGV2B128Plan(Function &F, ScalarEvolution &SE, UniformityInfo &UI,
   const DataLayout &DL = F.getDataLayout();
   CFGV2B128Plan Result;
   auto &Plan = Result.Publication;
+  Plan.Repeated = Repeated;
   SmallVector<LoadInst *, 24> Loads;
   SmallVector<StoreInst *, 24> Stores;
   SmallVector<LoadInst *, 48> Reads;
@@ -1977,6 +2137,24 @@ buildCFGV2B128Plan(Function &F, ScalarEvolution &SE, UniformityInfo &UI,
   if (!Plan.Tile || Loads.size() != 24 || Stores.size() != 24 ||
       Reads.size() != 48 || Barriers.size() != 8 || Fences != 16 || MFMA != 256)
     return Reject("incomplete-b128-events");
+  if (Repeated) {
+    for (unsigned S = 0; S != 4; ++S) {
+      auto *StoreBlock = S == 0   ? Loop->Preheader
+                         : S == 3 ? Loop->Drain
+                                  : Loop->Body;
+      auto *ReadBlock = S < 2 ? Loop->Body : Loop->Drain;
+      auto *LoadBlock = S < 2 ? Loop->Preheader : Loop->Body;
+      if (llvm::any_of(ArrayRef(Stores).slice(6 * S, 6),
+                       [&](auto *I) { return I->getParent() != StoreBlock; }) ||
+          llvm::any_of(ArrayRef(Reads).slice(12 * S, 12),
+                       [&](auto *I) { return I->getParent() != ReadBlock; }) ||
+          llvm::any_of(ArrayRef(Loads).slice(6 * S, 6),
+                       [&](auto *I) { return I->getParent() != LoadBlock; }) ||
+          Barriers[2 * S]->getParent() != ReadBlock ||
+          Barriers[2 * S + 1]->getParent() != ReadBlock)
+        return Reject("unproved-b128-loop-event-placement");
+    }
+  }
   auto Size = DL.getTypeAllocSize(Plan.Tile->getValueType());
   if (Size.isScalable() || Size.getFixedValue() != 24576 ||
       Plan.Tile->getAlign().valueOrOne() < Align(16) ||
@@ -2032,7 +2210,7 @@ buildCFGV2B128Plan(Function &F, ScalarEvolution &SE, UniformityInfo &UI,
       return Reject("overlapping-b128-destination-lifetime");
     unsigned FL = UINT_MAX, LL = 0, StageMFMA = 0;
     Instruction *MathEnd =
-        S == 3 ? F.getEntryBlock().getTerminator() : Stores[(S + 1) * 6];
+        S == 3 ? Stores[18]->getParent()->getTerminator() : Stores[(S + 1) * 6];
     for (Instruction *I = PA->getNextNode(); I != MathEnd;
          I = I->getNextNode()) {
       if (isa<StoreInst>(I) &&
@@ -2051,8 +2229,25 @@ buildCFGV2B128Plan(Function &F, ScalarEvolution &SE, UniformityInfo &UI,
     for (unsigned G = 0; G != 6; ++G) {
       auto *Store = Stores[S * 6 + G];
       auto *L = dyn_cast<LoadInst>(Store->getValueOperand());
-      if (!L || !is_contained(Loads, L) || !L->hasOneUse())
+      PHINode *Phi = nullptr;
+      if (Repeated && S == 1) {
+        Phi = dyn_cast<PHINode>(Store->getValueOperand());
+        if (!Phi || Phi->getParent() != Loop->Body ||
+            Phi->getNumIncomingValues() != 2 || !Phi->hasOneUse() ||
+            Phi->getIncomingValueForBlock(Loop->Body) != Loads[18 + G])
+          return Reject("unproved-b128-loop-payload-recurrence");
+        L = dyn_cast<LoadInst>(Phi->getIncomingValueForBlock(Loop->Preheader));
+        Plan.PayloadPhis.push_back(Phi);
+      }
+      if (!L || !is_contained(Loads, L) ||
+          (!L->hasOneUse() && !(Repeated && S == 3 && L->getNumUses() == 2 &&
+                                llvm::any_of(Plan.PayloadPhis, [&](PHINode *P) {
+                                  return P->getIncomingValueForBlock(
+                                             Loop->Body) == L;
+                                }))))
         return Reject("extra-b128-producer-payload-use");
+      if (Repeated && L != Loads[S * 6 + G])
+        return Reject("unproved-b128-loop-producer-order");
       for (unsigned T = 0; T != 256; ++T) {
         auto Byte =
             evalPointerOffset(Store->getPointerOperand(), Plan.Tile, T, DL);
@@ -2073,20 +2268,49 @@ buildCFGV2B128Plan(Function &F, ScalarEvolution &SE, UniformityInfo &UI,
         }
       }
       StringRef R;
-      auto Address = proveCFGV2Address(*L, SE, UI, DT, R);
+      auto Address = Repeated && S ? std::optional(Plan.Producers[G].Address)
+                     : Repeated ? proveCFGV2B128LoopAddress(*L, SE, UI, DT, R)
+                                : proveCFGV2Address(*L, SE, UI, DT, R);
       if (!Address)
         return Reject(R);
-      if (StringRef R = proveCFGV2DelayedRead(L, Stores[S * 6], DT, AA, Scope);
-          !R.empty())
-        return Reject(R);
-      if (S &&
-          !SE.getMinusSCEV(
-                 SE.getSCEV(L->getPointerOperand()),
-                 SE.getAddExpr(
-                     SE.getSCEV(Plan.Producers[G].Load->getPointerOperand()),
-                     SE.getConstant(Type::getInt64Ty(F.getContext()), 64 * S)))
-               ->isZero())
-        return Reject("unproved-b128-stage-source-equality");
+      if (!Repeated)
+        if (StringRef R =
+                proveCFGV2DelayedRead(L, Stores[S * 6], DT, AA, Scope);
+            !R.empty())
+          return Reject(R);
+      if (S) {
+        const SCEV *Delta =
+            SE.getConstant(Type::getInt64Ty(F.getContext()), 64 * S);
+        if (Repeated && S >= 2)
+          Delta = SE.getAddExpr(
+              Delta, SE.getMulExpr(SE.getSCEV(Loop->IV),
+                                   SE.getConstant(Delta->getType(), 64)));
+        if (!SE.getMinusSCEV(
+                   SE.getSCEV(L->getPointerOperand()),
+                   SE.getAddExpr(
+                       SE.getSCEV(Plan.Producers[G].Load->getPointerOperand()),
+                       Delta))
+                 ->isZero())
+          return Reject(Repeated ? "unproved-b128-loop-source-recurrence"
+                                 : "unproved-b128-stage-source-equality");
+      }
+      if (Repeated && S) {
+        // S1's value comes from entry on the first execution and from S3 on
+        // every backedge. S2 is IV+2. The drain uses the last S3 (IV+3).
+        // The exact original SCEV equations above establish all iterations.
+        if (!UI.isUniformAtDef(Loop->IV) ||
+            !DT.dominates(Loop->IV, Stores[S * 6]))
+          return Reject("unavailable-b128-loop-displacement");
+        Address->Base = SE.getAddExpr(
+            Address->Base, SE.getConstant(Loop->IV->getType(), 64 * S),
+            SE.getMulExpr(SE.getUnknown(Loop->IV),
+                          SE.getConstant(Loop->IV->getType(), 64)));
+      }
+      if (!canExpandCFGV2Address(Address->Base) ||
+          !canExpandCFGV2Address(Address->Residual) ||
+          !isCFGV2AddressAvailableAt(Address->Base, Stores[S * 6], DT) ||
+          !isCFGV2AddressAvailableAt(Address->Residual, Stores[S * 6], DT))
+        return Reject("unexpandable-b128-source-address");
       CFGV2PublicationProducer P{L, *Address, {}, {}, {}, int64_t(4096 * G), S};
       P.Stores.fill(Store);
       Plan.Producers.push_back(P);
@@ -2187,12 +2411,53 @@ buildCFGV2B128Plan(Function &F, ScalarEvolution &SE, UniformityInfo &UI,
   for (const auto &P : Plan.Producers)
     if (!UniqueLoads.insert(P.Load).second)
       return Reject("duplicate-b128-producer-identity");
-  for (unsigned S = 0; S != 4; ++S)
+  if (Repeated) {
+    if (Stores[0]->getParent() != Loop->Preheader ||
+        Stores[6]->getParent() != Loop->Body ||
+        Stores[12]->getParent() != Loop->Body ||
+        Stores[18]->getParent() != Loop->Drain ||
+        Plan.Stages[0].PublishRelease->getParent() != Loop->Body ||
+        Plan.Stages[1].PublishRelease->getParent() != Loop->Body ||
+        Plan.Stages[2].PublishRelease->getParent() != Loop->Drain ||
+        Plan.Stages[3].PublishRelease->getParent() != Loop->Drain)
+      return Reject("unproved-b128-loop-event-placement");
+    // Every source is readonly+noalias across the entire function, including
+    // both backedge paths. This proves sinking a prefetch never crosses a
+    // possible source modification or an unclassified ordering operation.
+    for (LoadInst *L : Loads) {
+      auto *Arg =
+          dyn_cast<Argument>(getUnderlyingObject(L->getPointerOperand()));
+      if (!Arg || !Arg->hasNoAliasAttr() || !Arg->onlyReadsMemory())
+        return Reject("unavailable-readonly-noalias-provenance");
+      for (Instruction &I : instructions(F))
+        if (isModSet(AA.getModRefInfo(&I, MemoryLocation::get(L))))
+          return Reject("unproved-b128-loop-source-invariance");
+    }
+    for (unsigned S : {0u, 2u}) {
+      if (StringRef R = checkCFGV2PublicationWindow(
+              Stores[S * 6], Stores[S * 6]->getParent()->getTerminator(),
+              ArrayRef(Stores).slice(S * 6, 6), Loads);
+          !R.empty())
+        return Reject(R);
+    }
+    // Stage2 is consumed at the next header OR in the full-tail drain.
+    // Neither edge may observe LDS before the matching publish barrier.
+    for (unsigned S : {0u, 2u})
+      if (StringRef R = checkCFGV2PublicationWindow(
+              &Plan.Stages[S].PublishRelease->getParent()->front(),
+              Plan.Stages[S].PublishRelease, {}, Loads);
+          !R.empty())
+        return Reject(R);
+  }
+  for (unsigned S = 0; S != 4; ++S) {
+    if (Repeated && (S == 0 || S == 2))
+      continue;
     if (StringRef R = checkCFGV2PublicationWindow(
             Stores[S * 6], Plan.Stages[S].PublishRelease,
             ArrayRef(Stores).slice(S * 6, 6), Loads);
         !R.empty())
       return Reject(R);
+  }
   return Result;
 }
 
@@ -2253,16 +2518,20 @@ static bool applyCFGV2B128Plan(Function &F, const CFGV2B128Plan &Bridge,
       Read->eraseFromParent();
   for (const auto &P : Plan.Producers)
     P.Stores[0]->eraseFromParent();
+  for (PHINode *Phi : Plan.PayloadPhis)
+    Phi->eraseFromParent();
   for (const auto &P : Plan.Producers)
     P.Load->eraseFromParent();
   return true;
 }
 
 static bool runCFGV2B128(Function &F, ScalarEvolution &SE, UniformityInfo &UI,
-                         DominatorTree &DT, AAResults &AA,
-                         const GCNSubtarget &ST) {
+                         DominatorTree &DT, PostDominatorTree &PDT,
+                         AAResults &AA, const GCNSubtarget &ST,
+                         bool LoopBackend) {
   StringRef Reason;
-  const auto Plan = buildCFGV2B128Plan(F, SE, UI, DT, AA, ST, Reason);
+  const auto Plan =
+      buildCFGV2B128Plan(F, SE, UI, DT, PDT, AA, ST, LoopBackend, Reason);
   const auto [Resources, Cost] =
       reportCFGV2ResourceCost(F, Plan ? &Plan->Publication : nullptr, ST);
   bool Selected =
@@ -2298,9 +2567,20 @@ static bool runCFGV2B128(Function &F, ScalarEvolution &SE, UniformityInfo &UI,
              << ",\"source_equality\":true,\"motion_proved\":true}";
     }
   }
-  errs() << "],\"logical_words_per_workgroup_stage\":12288,"
+  errs() << ']';
+  if (Plan && Plan->Publication.Repeated)
+    errs() << ",\"loop_form\":\"ck-interwave-v2-full-step2\","
+              "\"body_executions_min\":1,\"body_executions_max\":64,"
+              "\"taken_backedges\":\"T-1\",\"dynamic_stages\":\"2*T+2\","
+              "\"dynamic_producers\":\"6*(2*T+2)\","
+              "\"dynamic_additional_b128_reads\":\"12*(2*T+2)\","
+              "\"setup_base_work_cost\":null,\"dynamic_base_work_cost\":null,"
+              "\"whole_symbol_cost\":null,\"loop_proofs_complete\":true";
+  errs() << ",\"logical_words_per_workgroup_stage\":12288,"
             "\"physical_source_words_per_stage\":6144,"
-            "\"additional_b128_reads_per_region\":48,"
+            "\"additional_b128_reads_per_region\":"
+         << (Plan && Plan->Publication.Repeated ? "null" : "48")
+         << ","
             "\"publication_windows_proved\":"
          << (Plan ? 4 : 0) << "}\n";
   return Changed;
@@ -2309,11 +2589,11 @@ static bool runCFGV2B128(Function &F, ScalarEvolution &SE, UniformityInfo &UI,
 static bool runCFGV2Publication(Function &F, ScalarEvolution &SE,
                                 UniformityInfo &UI, DominatorTree &DT,
                                 PostDominatorTree &PDT, AAResults &AA,
-                                const GCNSubtarget &ST) {
+                                const GCNSubtarget &ST, bool LoopBackend) {
   for (Instruction &I : instructions(F))
     if (auto *II = dyn_cast<IntrinsicInst>(&I))
       if (II->getIntrinsicID() == Intrinsic::amdgcn_mfma_i32_32x32x8i8)
-        return runCFGV2B128(F, SE, UI, DT, AA, ST);
+        return runCFGV2B128(F, SE, UI, DT, PDT, AA, ST, LoopBackend);
   SmallVector<LoadInst *, 24> Producers;
   SmallVector<std::string, 8> MatcherReasons;
   const bool Matched =
@@ -2878,7 +3158,11 @@ bool AMDGPUCFGV2PublicationLegacy::runOnFunction(Function &F) {
         F, getAnalysis<ScalarEvolutionWrapperPass>().getSE(),
         getAnalysis<UniformityInfoWrapperPass>().getUniformityInfo(), DT, PDT,
         getAnalysis<AAResultsWrapperPass>().getAAResults(),
-        *static_cast<const GCNSubtarget *>(TM.getSubtargetImpl(F)));
+        *static_cast<const GCNSubtarget *>(TM.getSubtargetImpl(F)),
+        TM.getOptLevel() >= CodeGenOptLevel::Default &&
+            !TM.Options.EnableGlobalISel &&
+            getCGPassBuilderOption().EnableGlobalISelOption !=
+                cl::boolOrDefault::BOU_TRUE);
   }
   return false;
 }
@@ -2892,7 +3176,11 @@ AMDGPUCFGV2PublicationPass::run(Function &F, FunctionAnalysisManager &FAM) {
           FAM.getResult<DominatorTreeAnalysis>(F),
           FAM.getResult<PostDominatorTreeAnalysis>(F),
           FAM.getResult<AAManager>(F),
-          *static_cast<const GCNSubtarget *>(TM.getSubtargetImpl(F)))) {
+          *static_cast<const GCNSubtarget *>(TM.getSubtargetImpl(F)),
+          TM.getOptLevel() >= CodeGenOptLevel::Default &&
+              !TM.Options.EnableGlobalISel &&
+              getCGPassBuilderOption().EnableGlobalISelOption !=
+                  cl::boolOrDefault::BOU_TRUE)) {
     PreservedAnalyses PA;
     PA.preserveSet<CFGAnalyses>();
     return PA;

@@ -393,3 +393,25 @@ Normal automatic selection remains fail-closed.
 The accepted numeric interface exposes raw int32 accumulators and all logical
 MFMA input words. Host scale-1 rounding checks reproduce int32-to-fp32 followed
 by finite BF16 RNE. This does not certify a device BF16 epilogue or real CK load.
+
+## Repeated CK Full-tail experiment
+
+The named `ck-interwave-v2-full-step2` region has one single-block hotloop.
+The compiler proves a start-zero, step-two uniform stage counter.
+An IR guard restricts body executions T to 1..64.
+There are T body executions, T-1 taken backedges, and 2*T+2 K64 stages.
+The prologue publishes stage0. Each body consumes two stages and publishes two.
+The Full-tail drain consumes the last two stages. Other loop/tail forms reject.
+
+The static region has 24 producers and 24 coupled reader pairs.
+Those static counts are not dynamic cost bounds.
+Dynamic producer instructions are `6*(2*T+2)` per wave.
+The complete-pair transport adds `12*(2*T+2)` b128 reads per wave.
+Charge all prologue, body, drain, scalar-base materialization, residual work,
+`m0` setup, waits, hazard repairs, and diagnostic output work.
+Final register allocation and spills remain machine admission checks.
+The compiler reports all whole-dynamic-region cost terms as unknown.
+It does not reuse finite-region payload intervals or claim a register saving.
+Both existing experimental options remain necessary for unknown cost.
+Known nonpositive cost cannot use that override.
+This loop experiment has no automatic-selection or speed certificate.
