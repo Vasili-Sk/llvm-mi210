@@ -2545,6 +2545,7 @@ struct CFGV2ActualB1Plan {
   SmallVector<Instruction *, 128> Escapes;
   SmallVector<LoadInst *, 16> Fields;
   DenseMap<Value *, APInt> Known;
+  DenseMap<Value *, APInt> FrozenChoices;
   SmallVector<std::pair<Instruction *, APInt>, 32> GuardedConstants;
   DenseMap<BasicBlock *, BasicBlock *> Pred;
   GlobalVariable *Tile = nullptr;
@@ -2563,16 +2564,84 @@ class CFGV2ActualB1Eval {
   const DataLayout &DL;
   DenseMap<Value *, APInt> Cache;
   unsigned Lane;
+  bool Independent;
+
+  // Folding a bitvector does not prove its original poison preconditions.
+  static bool defined(Instruction *I, ArrayRef<Constant *> Ops) {
+    auto A = cast<ConstantInt>(Ops[0])->getValue();
+    APInt B = Ops.size() > 1 ? cast<ConstantInt>(Ops[1])->getValue() : A;
+    bool U = false, S = false;
+    switch (I->getOpcode()) {
+    case Instruction::Add: (void)A.uadd_ov(B, U); (void)A.sadd_ov(B, S); break;
+    case Instruction::Sub: (void)A.usub_ov(B, U); (void)A.ssub_ov(B, S); break;
+    case Instruction::Mul: (void)A.umul_ov(B, U); (void)A.smul_ov(B, S); break;
+    case Instruction::Shl:
+    case Instruction::LShr:
+    case Instruction::AShr:
+      if (B.uge(A.getBitWidth())) return false;
+      if (I->getOpcode() == Instruction::Shl) {
+        (void)A.ushl_ov(B, U); (void)A.sshl_ov(B, S);
+      } else if (I->isExact() &&
+                 !A.getLoBits(B.getZExtValue()).isZero()) return false;
+      break;
+    case Instruction::UDiv:
+    case Instruction::URem:
+    case Instruction::SDiv:
+    case Instruction::SRem:
+      if (B.isZero()) return false;
+      if ((I->getOpcode() == Instruction::SDiv ||
+           I->getOpcode() == Instruction::SRem) &&
+          A.isMinSignedValue() && B.isAllOnes()) return false;
+      if ((I->getOpcode() == Instruction::SDiv ||
+           I->getOpcode() == Instruction::UDiv) && I->isExact() &&
+          !(I->getOpcode() == Instruction::SDiv ? A.srem(B) : A.urem(B)).isZero())
+        return false;
+      break;
+    case Instruction::Trunc: {
+      unsigned W = I->getType()->getIntegerBitWidth();
+      U = A.trunc(W).zext(A.getBitWidth()) != A;
+      S = A.trunc(W).sext(A.getBitWidth()) != A;
+      break;
+    }
+    case Instruction::ZExt:
+      if (I->hasNonNeg() && A.isNegative()) return false;
+      break;
+    case Instruction::Or:
+      if (cast<PossiblyDisjointInst>(I)->isDisjoint() && !(A & B).isZero())
+        return false;
+      break;
+    case Instruction::ICmp:
+      if (cast<ICmpInst>(I)->hasSameSign() && A.isNegative() != B.isNegative())
+        return false;
+      break;
+    case Instruction::And:
+    case Instruction::Xor:
+    case Instruction::SExt:
+    case Instruction::Select:
+      if (I->hasPoisonGeneratingFlags()) return false;
+      break;
+    default:
+      return false;
+    }
+    if (isa<OverflowingBinaryOperator>(I) || isa<TruncInst>(I))
+      return !(I->hasNoUnsignedWrap() && U) && !(I->hasNoSignedWrap() && S);
+    return true;
+  }
 public:
   CFGV2ActualB1Eval(const CFGV2ActualB1Plan &P, const DataLayout &DL,
-                    unsigned Lane) : P(P), DL(DL), Lane(Lane) {}
+                    unsigned Lane, bool Independent = false)
+      : P(P), DL(DL), Lane(Lane), Independent(Independent) {}
   std::optional<APInt> get(Value *V, unsigned Depth = 0) {
     if (Depth > 256)
       return std::nullopt;
     if (auto *C = dyn_cast<ConstantInt>(V))
       return C->getValue();
-    if (auto I = P.Known.find(V); I != P.Known.end())
-      return I->second;
+    if (!Independent) {
+      if (auto I = P.Known.find(V); I != P.Known.end())
+        return I->second;
+      if (auto I = P.FrozenChoices.find(V); I != P.FrozenChoices.end())
+        return I->second;
+    }
     if (auto I = Cache.find(V); I != Cache.end())
       return I->second;
     auto *I = dyn_cast<Instruction>(V);
@@ -2595,7 +2664,7 @@ public:
         Result = APInt(32, 0);
         break;
       case Intrinsic::amdgcn_readfirstlane: {
-        CFGV2ActualB1Eval First(P, DL, Lane & ~63U);
+        CFGV2ActualB1Eval First(P, DL, Lane & ~63U, Independent);
         Result = First.get(II->getArgOperand(0), Depth + 1);
         break;
       }
@@ -2603,7 +2672,10 @@ public:
         return std::nullopt;
       }
     } else if (isa<FreezeInst>(I)) {
-      Result = get(I->getOperand(0), Depth + 1);
+      // A guard-bound value is not independent nonpoison evidence. Use a
+      // separate evaluator and cache, without record or frozen-choice roots.
+      CFGV2ActualB1Eval Pure(P, DL, Lane, true);
+      Result = Pure.get(I->getOperand(0), Depth + 1);
     } else {
       SmallVector<Constant *, 3> Ops;
       for (Value *Op : I->operands()) {
@@ -2612,8 +2684,8 @@ public:
           return std::nullopt;
         Ops.push_back(ConstantInt::get(I->getContext(), *C));
       }
-      // LLVM folds bitvectors, including signed division and exact shifts.
-      // A poison/undef result is never evidence for a guarded address.
+      if (Ops.empty() || !defined(I, Ops))
+        return std::nullopt;
       if (auto *C = dyn_cast_or_null<ConstantInt>(
               ConstantFoldInstOperands(I, Ops, DL)))
         Result = C->getValue();
@@ -2632,24 +2704,44 @@ public:
     unsigned Bits = DL.getIndexSizeInBits(G->getPointerAddressSpace());
     if (!Initial || Bits > 64)
       return std::nullopt;
-    APInt Offset(Bits, uint64_t(*Initial));
+    APInt Offset(128, 0), Start(128, uint64_t(*Initial), true);
+    auto *Object = dyn_cast<GlobalVariable>(Base);
+    auto Range = Object ? Object->getAbsoluteSymbolRange() : std::nullopt;
+    bool ZeroBase = Range && Range->isSingleElement() && Range->getLower().isZero();
     auto GTI = gep_type_begin(G);
     for (Value *Index : G->indices()) {
+      APInt Delta(128, 0);
       if (StructType *ST = GTI.getStructTypeOrNull()) {
         auto *C = dyn_cast<ConstantInt>(Index);
         if (!C || C->getZExtValue() >= ST->getNumElements())
           return std::nullopt;
-        Offset += APInt(Bits, DL.getStructLayout(ST)->getElementOffset(C->getZExtValue()));
+        Delta = APInt(128, DL.getStructLayout(ST)->getElementOffset(C->getZExtValue()));
       } else {
         auto N = get(Index);
         auto Size = DL.getTypeAllocSize(GTI.getIndexedType());
-        if (!N || Size.isScalable())
+        // Reject truncation and wrapped index arithmetic, even without flags.
+        if (!N || Size.isScalable() || !N->isSignedIntN(Bits))
           return std::nullopt;
-        Offset += N->sextOrTrunc(Bits) * APInt(Bits, Size.getFixedValue());
+        if (G->getNoWrapFlags().hasNoUnsignedWrap() && N->isNegative())
+          return std::nullopt;
+        Delta = N->sextOrTrunc(128) * APInt(128, Size.getFixedValue());
+      }
+      Offset += Delta;
+      APInt Total = Start + Offset;
+      if (!Delta.isSignedIntN(Bits) || !Offset.isSignedIntN(Bits) ||
+          !Total.isSignedIntN(Bits))
+        return std::nullopt;
+      // A zero displacement preserves an unknown base. For nonzero flagged
+      // LDS indexing, require the actual zero absolute symbol and allocation.
+      if (G->getNoWrapFlags() != GEPNoWrapFlags::none() && !Offset.isZero()) {
+        if (!Object || !ZeroBase || Total.isNegative() ||
+            Total.ugt(DL.getTypeAllocSize(Object->getValueType()).getFixedValue()) ||
+            (G->getNoWrapFlags().hasNoUnsignedWrap() && Offset.isNegative()))
+          return std::nullopt;
       }
       ++GTI;
     }
-    return Offset.getSExtValue();
+    return (Start + Offset).getSExtValue();
   }
 };
 
@@ -2777,6 +2869,16 @@ buildCFGV2ActualB1Plan(Function &F, UniformityInfo &UI, DominatorTree &DT,
     auto *Jump = dyn_cast<UncondBrInst>(Current->getTerminator());
     if (!Br && !Jump)
       return Reject("actual-b1-terminator");
+    // Bind only the SAME existing uniform freeze result. Its definition must
+    // dominate version selection. The equality is emitted by apply, below.
+    for (Instruction &I : *Current)
+      if (auto *Freeze = dyn_cast<FreezeInst>(&I))
+        if (UI.isUniformAtDef(Freeze) && DT.dominates(Freeze, P.Raw[0])) {
+          CFGV2ActualB1Eval E(P, DL, 0);
+          auto Value = E.get(Freeze->getOperand(0));
+          if (Value)
+            P.FrozenChoices.insert({Freeze, *Value});
+        }
     unsigned Successor = 0;
     if (Br) {
       std::optional<APInt> First;
@@ -3024,6 +3126,11 @@ buildCFGV2ActualB1Plan(Function &F, UniformityInfo &UI, DominatorTree &DT,
     if (Same)
       P.GuardedConstants.push_back({&I, *Value});
   }
+  for (const auto &[Choice, Value] : P.FrozenChoices)
+    if (!llvm::any_of(P.GuardedConstants, [&](const auto &C) {
+          return C.first == Choice && C.second == Value;
+        }))
+      return Reject("actual-b1-unbound-frozen-choice");
   return P;
 }
 

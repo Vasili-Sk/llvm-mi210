@@ -140,8 +140,102 @@ negatives['third-live-stage'] = replace_function(third)
 pointer = re.search(r'ptr addrspace\(3\) (%[^,]+),', store)[1]
 observer = '  call void @b1_observer(ptr addrspace(3) '+pointer+')'
 negatives['observer'] = replace_function(body.replace(wait, observer+'\n'+wait, 1))+'\ndeclare void @b1_observer(ptr addrspace(3))\n'
+# Poison/freeze cases stay CPU-only. Rejection must preserve the entire module,
+# including attributes and declarations. Do not remove the constraining assume.
+offset = re.search(r'\(ptr addrspace\(8\) [^,]+, i32 ([^,]+),', rawlines[0])[1]
+
+def offset_expression(lines, assume=False):
+    text = replace_function(once(body, rawlines[0], '\n'.join(
+        ['  '+x for x in lines] +
+        (['  %p1.allowed = icmp eq i32 %p1.offset, 0',
+          '  call void @llvm.assume(i1 %p1.allowed)'] if assume else []) +
+        [rawlines[0].replace(', i32 '+offset+',', ', i32 %p1.offset,', 1)])))
+    return text + ('\ndeclare void @llvm.assume(i1 noundef)\n' if assume else '')
+
+poison = {}
+poison['exact-independent-counterexample'] = offset_expression([
+    '%p1.overflow = add nuw i32 '+offset+', -1',
+    '%p1.choice = freeze i32 %p1.overflow',
+    '%p1.offset = add i32 %p1.choice, 1'], True)
+for name, expr, restore in [
+    ('nuw-add', 'add nuw i32 '+offset+', -1', 'add i32 %p1.value, 1'),
+    ('nsw-add', 'add nsw i32 '+offset+', 2147483647', 'sub i32 %p1.value, 2147483647'),
+    ('nuw-sub', 'sub nuw i32 '+offset+', 1', 'add i32 %p1.value, 1'),
+    ('disjoint', 'or disjoint i32 '+offset+', '+offset, 'add i32 %p1.value, 0'),
+    ('overshift', 'shl i32 '+offset+', 32', 'add i32 %p1.value, 0'),
+    ('zero-divisor', 'udiv i32 '+offset+', 0', 'add i32 %p1.value, 0'),
+    ('signed-div-overflow', 'sdiv i32 -2147483648, -1', 'add i32 %p1.value, '+offset),
+    ('signed-rem-overflow', 'srem i32 -2147483648, -1', 'add i32 %p1.value, '+offset),
+    ('trunc-nuw', 'trunc nuw i32 '+offset+' to i8', 'zext i8 %p1.value to i32'),
+    ('trunc-nsw', 'trunc nsw i32 '+offset+' to i8', 'sext i8 %p1.value to i32'),
+    ('zext-nneg', 'zext nneg i8 -1 to i32', 'sub i32 %p1.value, 255'),
+    ('exact-division', 'udiv exact i32 '+offset+', 3', 'mul i32 %p1.value, 3'),
+]:
+    poison[name] = offset_expression(['%p1.value = '+expr, '%p1.offset = '+restore])
+poison['icmp-samesign'] = offset_expression([
+    '%p1.cmp = icmp samesign ult i32 '+offset+', -1',
+    '%p1.bit = zext i1 %p1.cmp to i32',
+    '%p1.zero = sub i32 %p1.bit, %p1.bit',
+    '%p1.offset = add i32 '+offset+', %p1.zero'])
+for op in ('lshr', 'ashr'):
+    poison[op+'-exact'] = offset_expression([
+        '%p1.odd = or i32 '+offset+', 1',
+        '%p1.value = '+op+' exact i32 %p1.odd, 1',
+        '%p1.offset = shl i32 %p1.value, 1'])
+for flag in ('nuw', 'nsw'):
+    poison['shl-'+flag] = offset_expression([
+        '%p1.value = shl '+flag+' i32 '+offset+', 24',
+        '%p1.offset = lshr i32 %p1.value, 24'])
+poison['unknown-freeze-no-flags'] = offset_expression([
+    '%p1.offset = freeze i32 '+offset], True)
+poison['guard-dependent-cache'] = offset_expression([
+    '%p1.choice = freeze i32 '+offset,
+    '%p1.delta = sub i32 %p1.choice, '+offset,
+    '%p1.offset = add i32 '+offset+', %p1.delta'], True)
+# A prefix freeze whose operand depends on another guarded choice is not an
+# independent definedness root for a new divergent freeze.
+frozen = next(l for l in body.splitlines() if ' = freeze i32 %karg.' in l)
+frozen_name = frozen.strip().split(' =')[0]
+poison['guarded-choice-not-independent'] = offset_expression([
+    '%p1.value = add i32 '+offset+', '+frozen_name,
+    '%p1.choice = freeze i32 %p1.value',
+    '%p1.offset = sub i32 %p1.choice, '+frozen_name], True)
+# Preserve exactness requirements when scalar values supply the uniform path.
+raw_field = frozen.split('freeze i32 ')[1]
+prefix = '  %p1.prefix = add nuw i32 '+raw_field+', -1\n'+frozen.replace('freeze i32 '+raw_field, 'freeze i32 %p1.prefix')
+poison['prefix-poison-choice'] = replace_function(once(body, frozen, prefix))
+# A wrapped GEP index cannot acquire validity from a matching wrapped offset.
+pointer_offset = re.search(r'ptr addrspace\(3\) (%[^,]+),', store)[1]
+poison['gep-wrapped-index'] = replace_function(once(body, store,
+    '  %p1.gep = getelementptr inbounds i8, ptr addrspace(3) '+pointer_offset+', i64 4294967296\n'+
+    store.replace(pointer_offset, '%p1.gep', 1)))
+
 for name, text in negatives.items():
     policy(name, text)
+for level in (2, 3):
+    for name, text in poison.items():
+        policy('poison-o'+str(level)+'-'+name, text, level=level)
+    # Preserve supported wrapping arithmetic and independently defined freezes.
+    policy('safe-wrap-o'+str(level), offset_expression([
+        '%p1.value = add i32 '+offset+', -1',
+        '%p1.offset = add i32 %p1.value, 1']), True, level)
+    tid = re.search(r'^  (%[^ ]+) = .*@llvm.amdgcn.workitem.id.x\(\)', body, re.M)[1]
+    policy('safe-freeze-o'+str(level), offset_expression([
+        '%p1.choice = freeze i32 '+tid,
+        '%p1.delta = sub i32 %p1.choice, '+tid,
+        '%p1.offset = add nuw nsw i32 '+offset+', %p1.delta']), True, level)
+    policy('safe-wide-trunc-o'+str(level), offset_expression([
+        '%p1.wide = zext nneg i32 '+offset+' to i64',
+        '%p1.offset = trunc nuw nsw i64 %p1.wide to i32']), True, level)
+    policy('safe-signed-o'+str(level), offset_expression([
+        '%p1.negative = mul nsw i32 '+offset+', -1',
+        '%p1.offset = sub nsw i32 0, %p1.negative']), True, level)
+    policy('safe-exact-div-o'+str(level), offset_expression([
+        '%p1.value = sdiv exact i32 '+offset+', 16',
+        '%p1.offset = mul nuw nsw i32 %p1.value, 16']), True, level)
+    policy('safe-exact-o'+str(level), offset_expression([
+        '%p1.value = lshr exact i32 '+offset+', 4',
+        '%p1.offset = shl nuw nsw i32 %p1.value, 4']), True, level)
 
 # Both backend managers, O2/O3, final codegen including classic fallback.
 # No image from this fixture is imported or launched.
@@ -163,4 +257,4 @@ for level in (2, 3):
             assert re.search(r'\.'+key+r':\s+0\b', entry), (level, pm, key)
         for key, limit in [('sgpr_count', 102), ('vgpr_count', 256)]:
             assert int(re.search(r'\.'+key+r':\s+(\d+)', entry)[1]) <= limit
-print('Actual B1: positive, cost/off identity,', len(negatives), 'rejections, and four backend images passed')
+print('Actual B1: positive, cost/off identity,', len(negatives), 'old rejections,', len(poison)*2, 'poison rejections, and four backend images passed')
