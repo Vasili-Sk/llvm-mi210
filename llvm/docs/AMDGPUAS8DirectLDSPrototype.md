@@ -44,7 +44,12 @@ intrinsic.
 - The auxiliary and cache fields are zero.
 - The width is 16 bytes.
 - The admitted source address is aligned to 16 bytes.
-- All 16 source bytes are inside the descriptor range.
+- Every active lane makes a normal, bound, fully in-range 16-byte source
+  access.
+- All 16 bytes at every resulting global source address have mapped and
+  readable backing.
+- No source access depends on OOB, unbound, fault-suppression, or special
+  mapping behavior.
 - The address calculation does not wrap.
 - The resource has an admitted 48-bit base.
 - The resource and LDS base are wave-uniform.
@@ -53,15 +58,23 @@ intrinsic.
 - The caller preserves the required execution, ordering, and synchronization
   conditions.
 
+Descriptor syntax, a numeric range, and numeric address equality do not prove
+that an address has mapped and readable backing.
+
 A future caller must retain the exact original resource and raw-offset choices
 as proof identities. It can use a separately proved equivalent offset
-rematerialization.
+rematerialization. It must obtain the backing and mapping proof from existing
+program facts before it creates the intrinsic.
 
-The IR verifier checks types and constant controls. It cannot prove dynamic
-resource fields, range, base alignment, no-wrap facts, active-lane facts, or
-caller choice facts. Unsupported source executions must keep their original
-classic path. This intrinsic does not add assumptions, ABI records, or
-undefined behavior to make an execution eligible.
+The IR verifier checks types and constant controls. The raw byte offset is
+intentionally not an immediate argument. Structural acceptance of a dynamic,
+poison, or `undef` raw offset does not prove valid-domain eligibility. The IR
+verifier cannot prove dynamic resource fields, range, backing, mapping, base
+alignment, no-wrap facts, active-lane facts, or caller choice facts.
+Unsupported source executions must keep their original classic path. This
+intrinsic does not add assumptions, a new source-input ABI, `dereferenceable`
+or `noundef` claims, or a source undefined behavior shortcut to make an
+execution eligible.
 
 ## Lowering and memory model
 
@@ -100,6 +113,11 @@ Four lanes form one 16-dword destination group. The payload word order is
 `{0, 2, 1, 3}`. One lane reads its four logical words at byte offsets
 `{0, 32, 16, 48}` from its position in the group. The complete wave footprint
 is 1024 bytes.
+
+The XOR sink keeps all four reads live. XOR is permutation-insensitive. The
+static opcode and LDS-offset checks support the native-layout model. The sink
+is not a numerical GPU word-order proof. This evidence limit does not block
+the CPU-only mechanism. No GPU execution is part of this prototype.
 
 The comparison uses `-verify-machineinstrs`. It covers O2 and O3. It covers
 the legacy and new LLVM pass-manager modes.
@@ -178,9 +196,11 @@ The focused tests are:
 - `llvm/test/CodeGen/AMDGPU/gfx90a-as8-global-load-lds-x4-invalid.ll`
 
 The verifier test rejects wrong pointer address spaces, a wrong width type, a
-wrong width value, nonzero controls, nonconstant immediate controls, and alias
-metadata. The code-generation tests check the target and selector gates,
-native layout, dual MMOs, waits, hazard handling, final opcode, and encoding.
+wrong width value, nonzero controls, nonconstant immediate controls, poison
+and `undef` immediate controls, and alias metadata. It also locks the raw
+offset as a non-immediate structural operand. The code-generation tests check
+the target and selector gates, native layout, dual MMOs, waits, hazard
+handling, final opcode, and encoding.
 They also check that the generic path still fails on gfx90a and compiles on
 gfx950.
 
