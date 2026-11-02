@@ -1912,6 +1912,26 @@ void SITargetLowering::getTgtMemIntrinsic(SmallVectorImpl<IntrinsicInfo> &Infos,
     Infos.push_back(Info);
     return;
   }
+  case Intrinsic::amdgcn_gfx90a_as8_global_load_lds_x4: {
+    // Entry 0: Read one aligned 16-byte tuple through the admitted AS8
+    // resource. The raw byte offset stays an encoded operand, so the resource
+    // pointer is the honest alias identity and not a fixed effective address.
+    Info.opc = ISD::INTRINSIC_VOID;
+    Info.memVT = MVT::i128;
+    Info.ptrVal = CI.getArgOperand(0);
+    Info.align = Align(16);
+    Info.flags = Flags | MachineMemOperand::MOLoad;
+    Infos.push_back(Info);
+
+    // Entry 1: Write the full native gfx90a x4 wave layout. Wave64 places 256
+    // dwords in a 1024-byte LDS footprint relative to the uniform base.
+    Info.memVT = EVT::getIntegerVT(CI.getContext(), 1024 * 8);
+    Info.ptrVal = CI.getArgOperand(1);
+    Info.align = Align(4);
+    Info.flags = Flags | MachineMemOperand::MOStore;
+    Infos.push_back(Info);
+    return;
+  }
   case Intrinsic::amdgcn_global_load_lds_base: {
     unsigned Width = cast<ConstantInt>(CI.getArgOperand(3))->getZExtValue();
     auto *Aux = cast<ConstantInt>(CI.getArgOperand(4));
@@ -13041,6 +13061,58 @@ SDValue SITargetLowering::LowerINTRINSIC_VOID(SDValue Op,
     auto *Load = DAG.getMachineNode(Opc, DL, M->getVTList(), Ops);
     DAG.setNodeMemRefs(Load, M->memoperands());
 
+    return SDValue(Load, 0);
+  }
+  case Intrinsic::amdgcn_gfx90a_as8_global_load_lds_x4: {
+    auto Diagnose = [&](const Twine &Message) {
+      DAG.getContext()->diagnose(DiagnosticInfoUnsupported(
+          DAG.getMachineFunction().getFunction(), Message, DL.getDebugLoc()));
+      return Chain;
+    };
+    if (Subtarget->isWave32())
+      return Diagnose("gfx90a AS8 global x4 load-to-LDS requires wave64");
+    if (!Subtarget->hasGFX90AInsts() || Subtarget->hasGFX940Insts())
+      return Diagnose("gfx90a AS8 global x4 load-to-LDS requires gfx90a");
+
+    const auto *Width = dyn_cast<ConstantSDNode>(Op.getOperand(4));
+    if (!Width || Width->getZExtValue() != 16)
+      return Diagnose("gfx90a AS8 global x4 load-to-LDS width must be 16");
+    const auto *SOffset = dyn_cast<ConstantSDNode>(Op.getOperand(6));
+    if (!SOffset || !SOffset->isZero())
+      return Diagnose(
+          "gfx90a AS8 global x4 load-to-LDS scalar offset must be zero");
+    const auto *InstOffset = dyn_cast<ConstantSDNode>(Op.getOperand(7));
+    if (!InstOffset || !InstOffset->isZero())
+      return Diagnose(
+          "gfx90a AS8 global x4 load-to-LDS instruction offset must be zero");
+    const auto *Aux = dyn_cast<ConstantSDNode>(Op.getOperand(8));
+    if (!Aux || !Aux->isZero())
+      return Diagnose(
+          "gfx90a AS8 global x4 load-to-LDS auxiliary flags must be zero");
+
+    // AS8 pointers use an i128 SelectionDAG value. Drop the descriptor extent
+    // and configuration dwords before register allocation. Only the admitted
+    // low scalar address pair reaches the direct-load pseudo.
+    SDValue Rsrc = bufferRsrcPtrToVector(Op.getOperand(2), DAG);
+    SDValue SAddrWords = DAG.getNode(
+        ISD::EXTRACT_SUBVECTOR, DL, MVT::v2i32, Rsrc,
+        DAG.getVectorIdxConstant(0, DL));
+    SDValue SAddr =
+        DAG.getNode(ISD::BITCAST, DL, MVT::i64, SAddrWords);
+    SDValue VOffset = Op.getOperand(5);
+    SDValue LDSBase = Op.getOperand(3);
+    if (LDSBase->isDivergent())
+      LDSBase = SDValue(DAG.getMachineNode(AMDGPU::V_READFIRSTLANE_B32, DL,
+                                           MVT::i32, LDSBase), 0);
+
+    SmallVector<SDValue, 7> Ops{
+        SAddr, VOffset, LDSBase, DAG.getTargetConstant(0, DL, MVT::i32),
+        DAG.getTargetConstant(0, DL, MVT::i32),
+        DAG.getTargetConstant(0, DL, MVT::i8), Chain};
+    auto *M = cast<MemSDNode>(Op);
+    auto *Load = DAG.getMachineNode(AMDGPU::GLOBAL_LOAD_LDS_DWORDX4_SADDR_BASE,
+                                    DL, M->getVTList(), Ops);
+    DAG.setNodeMemRefs(Load, M->memoperands());
     return SDValue(Load, 0);
   }
   case Intrinsic::amdgcn_global_load_lds_base: {

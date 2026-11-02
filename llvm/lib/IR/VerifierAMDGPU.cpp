@@ -306,6 +306,38 @@ void llvm::verifyAMDGPUIntrinsicCall(VerifierSupport &VS, Intrinsic::ID ID,
           &Call);
     break;
   }
+  case Intrinsic::amdgcn_gfx90a_as8_global_load_lds_x4: {
+    const auto *Width = dyn_cast<ConstantInt>(Call.getArgOperand(2));
+    Check(Width, "gfx90a AS8 global x4 load-to-LDS width must be a constant",
+          &Call);
+    Check(Width->equalsInt(16),
+          "gfx90a AS8 global x4 load-to-LDS width must be 16", &Call);
+    const auto *SOffset = dyn_cast<ConstantInt>(Call.getArgOperand(4));
+    Check(SOffset,
+          "gfx90a AS8 global x4 load-to-LDS scalar offset must be a constant",
+          &Call);
+    Check(SOffset->isZero(),
+          "gfx90a AS8 global x4 load-to-LDS scalar offset must be zero", &Call);
+    const auto *InstOffset = dyn_cast<ConstantInt>(Call.getArgOperand(5));
+    Check(InstOffset,
+          "gfx90a AS8 global x4 load-to-LDS instruction offset must be a "
+          "constant",
+          &Call);
+    Check(InstOffset->isZero(),
+          "gfx90a AS8 global x4 load-to-LDS instruction offset must be zero",
+          &Call);
+    const auto *Aux = dyn_cast<ConstantInt>(Call.getArgOperand(6));
+    Check(Aux,
+          "gfx90a AS8 global x4 load-to-LDS auxiliary flags must be a constant",
+          &Call);
+    Check(Aux->isZero(),
+          "gfx90a AS8 global x4 load-to-LDS auxiliary flags must be zero",
+          &Call);
+    Check(!Call.getAAMetadata(),
+          "gfx90a AS8 global x4 load-to-LDS does not accept alias metadata",
+          &Call);
+    break;
+  }
   case Intrinsic::amdgcn_load_to_lds:
   case Intrinsic::amdgcn_load_async_to_lds:
   case Intrinsic::amdgcn_global_load_lds:

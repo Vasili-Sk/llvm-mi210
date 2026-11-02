@@ -2958,6 +2958,26 @@ def int_amdgcn_global_load_lds_base : Intrinsic<
            IntrNoCallback, IntrNoFree],
           "", [SDNPMemOperand]>,
           ClangBuiltin<"__builtin_amdgcn_global_load_lds_base">;
+
+// Prototype-only gfx90a transport. This operation keeps an AS8 resource in IR,
+// but selects a GLOBAL x4 direct-to-LDS instruction from its admitted base.
+// It does not enable a gfx90a MUBUF x4 instruction.
+def int_amdgcn_gfx90a_as8_global_load_lds_x4 : Intrinsic<
+          [],
+          [AMDGPUBufferRsrcTy,     // Admitted wave-uniform raw resource
+           LLVMQualPointerType<3>, // Wave-uniform native-layout LDS base
+           llvm_i32_ty,            // Data byte size: exactly 16
+           llvm_i32_ty,            // Original per-lane raw byte offset
+           llvm_i32_ty,            // Scalar offset: exactly zero
+           llvm_i32_ty,            // Instruction offset: exactly zero
+           llvm_i32_ty],           // Auxiliary/cache flags: exactly zero
+          [IntrWillReturn, IntrArgMemOnly,
+           NoCapture<ArgIndex<0>>, ReadOnly<ArgIndex<0>>,
+           NoCapture<ArgIndex<1>>, WriteOnly<ArgIndex<1>>,
+           ImmArg<ArgIndex<2>>, ImmArg<ArgIndex<4>>,
+           ImmArg<ArgIndex<5>>, ImmArg<ArgIndex<6>>,
+           IntrNoCallback, IntrNoFree],
+          "", [SDNPMemOperand]>;
 def int_amdgcn_global_load_async_lds : AMDGPUGlobalLoadLDS, ClangBuiltin<"__builtin_amdgcn_global_load_async_lds">;
 
 // This is IntrHasSideEffects because it reads from a volatile hardware register.
