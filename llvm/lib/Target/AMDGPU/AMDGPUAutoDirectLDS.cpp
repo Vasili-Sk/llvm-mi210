@@ -43,6 +43,7 @@
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/ErrorHandling.h"
 #include "llvm/Target/CGPassBuilderOption.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/ValueMapper.h"
@@ -2534,6 +2535,13 @@ static bool applyCFGV2B128Plan(Function &F, const CFGV2B128Plan &Bridge,
 
 // The actual application is a distinct domain from the V04/V05 extraction.
 // Facts below are conditional on an in-kernel guard, never host promises.
+struct CFGV2ActualB1IntegerRoot {
+  LoadInst *Load = nullptr;
+  uint32_t Byte = 0;
+  uint32_t Required = 0;
+  unsigned OriginalUses = 0;
+};
+
 struct CFGV2ActualB1Plan {
   SmallVector<IntrinsicInst *, 24> Raw;
   SmallVector<StoreInst *, 24> Stores;
@@ -2551,13 +2559,26 @@ struct CFGV2ActualB1Plan {
   GlobalVariable *Tile = nullptr;
   BasicBlock *Preheader = nullptr, *Body = nullptr, *Drain = nullptr;
   Instruction *Join = nullptr;
-  std::array<Value *, 2> Bases{}, FlatBases{};
+  std::array<Value *, 2> Bases{};
+  std::array<IntrinsicInst *, 2> Resources{};
+  std::array<Instruction *, 3> BExtentMotion{};
+  std::array<CFGV2ActualB1IntegerRoot, 7> IntegerRoots{};
+  FreezeInst *NChoice = nullptr;
+  std::array<IntrinsicInst *, 2> GroupIDs{}; // Z, then X.
+  IntrinsicInst *ThreadID = nullptr;
   std::array<IntrinsicInst *, 4> PublicationWaits{};
 };
 
-// These are the actual Problem fields, not a serialized surrogate argument.
-static constexpr std::array<uint32_t, 17> CFGV2ActualB1Fields = {
-    256, 128, 256, 256, 256, 0, 0, 128, 1, 256, 128, 256, 256, 16, 16, 1, 1};
+// C2 binds only these seven original record loads to shared choices. The
+// existing byte-20 freeze remains the sole N choice.
+static constexpr std::array<std::array<uint32_t, 3>, 7>
+    CFGV2ActualB1IntegerRoots = {{{16, 256, 12},
+                                  {24, 256, 1},
+                                  {28, 256, 12},
+                                  {32, 256, 4},
+                                  {48, 1, 1},
+                                  {60, 256, 3},
+                                  {68, 16, 1}}};
 
 class CFGV2ActualB1Eval {
   const CFGV2ActualB1Plan &P;
@@ -2572,29 +2593,44 @@ class CFGV2ActualB1Eval {
     APInt B = Ops.size() > 1 ? cast<ConstantInt>(Ops[1])->getValue() : A;
     bool U = false, S = false;
     switch (I->getOpcode()) {
-    case Instruction::Add: (void)A.uadd_ov(B, U); (void)A.sadd_ov(B, S); break;
-    case Instruction::Sub: (void)A.usub_ov(B, U); (void)A.ssub_ov(B, S); break;
-    case Instruction::Mul: (void)A.umul_ov(B, U); (void)A.smul_ov(B, S); break;
+    case Instruction::Add:
+      (void)A.uadd_ov(B, U);
+      (void)A.sadd_ov(B, S);
+      break;
+    case Instruction::Sub:
+      (void)A.usub_ov(B, U);
+      (void)A.ssub_ov(B, S);
+      break;
+    case Instruction::Mul:
+      (void)A.umul_ov(B, U);
+      (void)A.smul_ov(B, S);
+      break;
     case Instruction::Shl:
     case Instruction::LShr:
     case Instruction::AShr:
-      if (B.uge(A.getBitWidth())) return false;
+      if (B.uge(A.getBitWidth()))
+        return false;
       if (I->getOpcode() == Instruction::Shl) {
-        (void)A.ushl_ov(B, U); (void)A.sshl_ov(B, S);
-      } else if (I->isExact() &&
-                 !A.getLoBits(B.getZExtValue()).isZero()) return false;
+        (void)A.ushl_ov(B, U);
+        (void)A.sshl_ov(B, S);
+      } else if (I->isExact() && !A.getLoBits(B.getZExtValue()).isZero())
+        return false;
       break;
     case Instruction::UDiv:
     case Instruction::URem:
     case Instruction::SDiv:
     case Instruction::SRem:
-      if (B.isZero()) return false;
+      if (B.isZero())
+        return false;
       if ((I->getOpcode() == Instruction::SDiv ||
            I->getOpcode() == Instruction::SRem) &&
-          A.isMinSignedValue() && B.isAllOnes()) return false;
+          A.isMinSignedValue() && B.isAllOnes())
+        return false;
       if ((I->getOpcode() == Instruction::SDiv ||
-           I->getOpcode() == Instruction::UDiv) && I->isExact() &&
-          !(I->getOpcode() == Instruction::SDiv ? A.srem(B) : A.urem(B)).isZero())
+           I->getOpcode() == Instruction::UDiv) &&
+          I->isExact() &&
+          !(I->getOpcode() == Instruction::SDiv ? A.srem(B) : A.urem(B))
+               .isZero())
         return false;
       break;
     case Instruction::Trunc: {
@@ -2604,7 +2640,8 @@ class CFGV2ActualB1Eval {
       break;
     }
     case Instruction::ZExt:
-      if (I->hasNonNeg() && A.isNegative()) return false;
+      if (I->hasNonNeg() && A.isNegative())
+        return false;
       break;
     case Instruction::Or:
       if (cast<PossiblyDisjointInst>(I)->isDisjoint() && !(A & B).isZero())
@@ -2618,7 +2655,8 @@ class CFGV2ActualB1Eval {
     case Instruction::Xor:
     case Instruction::SExt:
     case Instruction::Select:
-      if (I->hasPoisonGeneratingFlags()) return false;
+      if (I->hasPoisonGeneratingFlags())
+        return false;
       break;
     default:
       return false;
@@ -2627,6 +2665,7 @@ class CFGV2ActualB1Eval {
       return !(I->hasNoUnsignedWrap() && U) && !(I->hasNoSignedWrap() && S);
     return true;
   }
+
 public:
   CFGV2ActualB1Eval(const CFGV2ActualB1Plan &P, const DataLayout &DL,
                     unsigned Lane, bool Independent = false)
@@ -2707,7 +2746,8 @@ public:
     APInt Offset(128, 0), Start(128, uint64_t(*Initial), true);
     auto *Object = dyn_cast<GlobalVariable>(Base);
     auto Range = Object ? Object->getAbsoluteSymbolRange() : std::nullopt;
-    bool ZeroBase = Range && Range->isSingleElement() && Range->getLower().isZero();
+    bool ZeroBase =
+        Range && Range->isSingleElement() && Range->getLower().isZero();
     auto GTI = gep_type_begin(G);
     for (Value *Index : G->indices()) {
       APInt Delta(128, 0);
@@ -2715,7 +2755,8 @@ public:
         auto *C = dyn_cast<ConstantInt>(Index);
         if (!C || C->getZExtValue() >= ST->getNumElements())
           return std::nullopt;
-        Delta = APInt(128, DL.getStructLayout(ST)->getElementOffset(C->getZExtValue()));
+        Delta = APInt(
+            128, DL.getStructLayout(ST)->getElementOffset(C->getZExtValue()));
       } else {
         auto N = get(Index);
         auto Size = DL.getTypeAllocSize(GTI.getIndexedType());
@@ -2735,7 +2776,8 @@ public:
       // LDS indexing, require the actual zero absolute symbol and allocation.
       if (G->getNoWrapFlags() != GEPNoWrapFlags::none() && !Offset.isZero()) {
         if (!Object || !ZeroBase || Total.isNegative() ||
-            Total.ugt(DL.getTypeAllocSize(Object->getValueType()).getFixedValue()) ||
+            Total.ugt(
+                DL.getTypeAllocSize(Object->getValueType()).getFixedValue()) ||
             (G->getNoWrapFlags().hasNoUnsignedWrap() && Offset.isNegative()))
           return std::nullopt;
       }
@@ -2747,7 +2789,7 @@ public:
 
 static std::optional<CFGV2ActualB1Plan>
 buildCFGV2ActualB1Plan(Function &F, UniformityInfo &UI, DominatorTree &DT,
-                      const GCNSubtarget &ST, bool DAG, StringRef &Reason) {
+                       const GCNSubtarget &ST, bool DAG, StringRef &Reason) {
   auto Reject = [&](StringRef R) -> std::optional<CFGV2ActualB1Plan> {
     Reason = R;
     return std::nullopt;
@@ -2768,9 +2810,11 @@ buildCFGV2ActualB1Plan(Function &F, UniformityInfo &UI, DominatorTree &DT,
   if (!F.getName().starts_with("_ZN2ck35kernel_gemm_xdl_cshuffle_v3_multi_d") ||
       !F.getName().contains("Lb1ELNS_25InMemoryDataOperationEnumE0") ||
       !F.getName().ends_with("Li2ELNS_10TailNumberE10EEEvNT_8ArgumentE") ||
-      F.getMetadata("reqd_work_group_size") || !F.getArg(0)->onlyReadsMemory() ||
-      DL.getPointerSizeInBits(1) != 64 || DL.getIndexSizeInBits(1) != 64 ||
-      DL.getIndexSizeInBits(3) != 32)
+      F.getMetadata("reqd_work_group_size") ||
+      !F.getArg(0)->onlyReadsMemory() || DL.getPointerSizeInBits(1) != 64 ||
+      DL.getIndexSizeInBits(1) != 64 || DL.getIndexSizeInBits(3) != 32 ||
+      DL.getPointerSizeInBits(8) != 128 || DL.getIndexSizeInBits(8) != 48 ||
+      !DL.isNonIntegralAddressSpace(8))
     return Reject("actual-b1-entry-contract");
   CFGV2ActualB1Plan P;
   DenseMap<Instruction *, unsigned> Order;
@@ -2780,25 +2824,44 @@ buildCFGV2ActualB1Plan(Function &F, UniformityInfo &UI, DominatorTree &DT,
     if (auto *L = dyn_cast<LoadInst>(&I)) {
       if (L->getPointerAddressSpace() == 4) {
         int64_t Off = 0;
-        Value *Base = GetPointerBaseWithConstantOffset(L->getPointerOperand(), Off, DL);
+        Value *Base =
+            GetPointerBaseWithConstantOffset(L->getPointerOperand(), Off, DL);
         if (Base != F.getArg(0) || !L->isSimple() || !UI.isUniformAtDef(L))
           return Reject("actual-b1-record-provenance");
         if (L->getType()->isIntegerTy(32)) {
           if (Off < 16 || Off >= 84 || Off % 4)
             return Reject("actual-b1-record-field");
-          P.Known.insert({L, APInt(32, CFGV2ActualB1Fields[(Off - 16) / 4])});
           P.Fields.push_back(L);
-        } else if (!L->getType()->isPointerTy() || Off < 88 || Off > 120 || Off % 8)
+          // The evaluator may use only values that the complete C2 predicate
+          // binds. Byte 20 is allowed only because its sole use is the same
+          // existing N freeze that the predicate checks.
+          if (Off == 20)
+            P.Known.insert({L, APInt(32, 128)});
+          for (unsigned Root = 0; Root != CFGV2ActualB1IntegerRoots.size();
+               ++Root)
+            if (Off == CFGV2ActualB1IntegerRoots[Root][0]) {
+              if (P.IntegerRoots[Root].Load)
+                return Reject("actual-b1-duplicate-integer-root");
+              P.IntegerRoots[Root] = {L, uint32_t(Off),
+                                      CFGV2ActualB1IntegerRoots[Root][1],
+                                      CFGV2ActualB1IntegerRoots[Root][2]};
+              P.Known.insert(
+                  {L, APInt(32, CFGV2ActualB1IntegerRoots[Root][1])});
+            }
+        } else if (!L->getType()->isPointerTy() || Off < 88 || Off > 120 ||
+                   Off % 8)
           return Reject("actual-b1-record-field");
       }
       if (L->getPointerAddressSpace() == 3 &&
-          L->getType() == FixedVectorType::get(Type::getInt32Ty(F.getContext()), 4))
+          L->getType() ==
+              FixedVectorType::get(Type::getInt32Ty(F.getContext()), 4))
         AllReaders.push_back(L);
     }
     if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
       switch (II->getIntrinsicID()) {
       case Intrinsic::amdgcn_raw_ptr_buffer_load:
-        if (II->getType() == FixedVectorType::get(Type::getInt32Ty(F.getContext()), 4))
+        if (II->getType() ==
+            FixedVectorType::get(Type::getInt32Ty(F.getContext()), 4))
           P.Raw.push_back(II);
         break;
       case Intrinsic::amdgcn_s_barrier:
@@ -2813,7 +2876,8 @@ buildCFGV2ActualB1Plan(Function &F, UniformityInfo &UI, DominatorTree &DT,
     }
     if (auto *S = dyn_cast<StoreInst>(&I))
       if (S->getPointerAddressSpace() == 3 &&
-          S->getValueOperand()->getType() == FixedVectorType::get(Type::getInt32Ty(F.getContext()), 4))
+          S->getValueOperand()->getType() ==
+              FixedVectorType::get(Type::getInt32Ty(F.getContext()), 4))
         P.Stores.push_back(S);
   }
   if (P.Raw.size() != 24 || P.Stores.size() != 24 || AllReaders.size() != 48 ||
@@ -2828,6 +2892,22 @@ buildCFGV2ActualB1Plan(Function &F, UniformityInfo &UI, DominatorTree &DT,
   for (unsigned N = 0; N != 17; ++N)
     if (FieldUses[N] != unsigned(N <= 8 || N == 11 || N == 13))
       return Reject("actual-b1-incomplete-record-guard");
+  for (const auto &Root : P.IntegerRoots)
+    if (!Root.Load || Root.Load->getNumUses() != Root.OriginalUses ||
+        Root.Load->getParent() != &F.getEntryBlock())
+      return Reject("actual-b1-integer-root-use-binding");
+  LoadInst *NLoad = nullptr;
+  for (LoadInst *L : P.Fields) {
+    int64_t Offset = 0;
+    GetPointerBaseWithConstantOffset(L->getPointerOperand(), Offset, DL);
+    if (Offset == 20)
+      NLoad = L;
+  }
+  if (!NLoad || !NLoad->hasOneUse() ||
+      !(P.NChoice = dyn_cast<FreezeInst>(*NLoad->user_begin())) ||
+      P.NChoice->getOperand(0) != NLoad ||
+      P.NChoice->getParent() != &F.getEntryBlock())
+    return Reject("actual-b1-existing-n-choice");
   P.Reads = AllReaders;
   P.Preheader = P.Raw[0]->getParent();
   P.Body = P.Reads[0]->getParent();
@@ -2841,9 +2921,20 @@ buildCFGV2ActualB1Plan(Function &F, UniformityInfo &UI, DominatorTree &DT,
   for (Instruction &I : instructions(F))
     if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
       if (II->getIntrinsicID() == Intrinsic::amdgcn_workitem_id_x) {
-        if (II->getParent() != P.Preheader || !DT.dominates(II, P.Raw[0]))
+        if (II->getParent() != P.Preheader || !DT.dominates(II, P.Raw[0]) ||
+            P.ThreadID)
           return Reject("actual-b1-thread-id-placement");
+        P.ThreadID = II;
         ++ThreadIDs;
+      }
+      if (II->getIntrinsicID() == Intrinsic::amdgcn_workgroup_id_z ||
+          II->getIntrinsicID() == Intrinsic::amdgcn_workgroup_id_x) {
+        unsigned Index =
+            II->getIntrinsicID() == Intrinsic::amdgcn_workgroup_id_z ? 0 : 1;
+        if (P.GroupIDs[Index] || II->getParent() != &F.getEntryBlock() ||
+            !DT.dominates(II, P.Raw[0]))
+          return Reject("actual-b1-group-id-placement");
+        P.GroupIDs[Index] = II;
       }
       if (II->getIntrinsicID() == Intrinsic::amdgcn_s_waitcnt) {
         if (!match(II->getArgOperand(0), m_SpecificInt(49279)))
@@ -2854,7 +2945,7 @@ buildCFGV2ActualB1Plan(Function &F, UniformityInfo &UI, DominatorTree &DT,
           !DT.dominates(II, P.Raw[0]))
         return Reject("actual-b1-scope-declaration-placement");
     }
-  if (ThreadIDs != 1 || Waits != 24)
+  if (ThreadIDs != 1 || Waits != 24 || !P.GroupIDs[0] || !P.GroupIDs[1])
     return Reject("actual-b1-thread-id-or-wait-count");
   // Derive the one real B1 execution from the actual branch/phi SSA. Reject
   // any changed init/step/latch or another path, rather than sampling a loop.
@@ -2905,9 +2996,11 @@ buildCFGV2ActualB1Plan(Function &F, UniformityInfo &UI, DominatorTree &DT,
       !match(Cmp->getOperand(0), m_Add(m_Value(IVValue), m_SpecificInt(2))))
     return Reject("actual-b1-i32-latch");
   auto *IV = dyn_cast<PHINode>(IVValue);
-  if (!IV || !IV->getType()->isIntegerTy(32) || IV->getNumIncomingValues() != 2 ||
+  if (!IV || !IV->getType()->isIntegerTy(32) ||
+      IV->getNumIncomingValues() != 2 ||
       !match(IV->getIncomingValueForBlock(P.Preheader), m_Zero()) ||
-      IV->getIncomingValueForBlock(P.Body) != Cmp->getOperand(0) || !UI.isUniformAtDef(IV))
+      IV->getIncomingValueForBlock(P.Body) != Cmp->getOperand(0) ||
+      !UI.isUniformAtDef(IV))
     return Reject("actual-b1-i32-recurrence");
   for (LoadInst *L : P.Fields)
     if (!DT.dominates(L, P.Raw[0]))
@@ -2927,11 +3020,13 @@ buildCFGV2ActualB1Plan(Function &F, UniformityInfo &UI, DominatorTree &DT,
     if (InRegion(&I)) {
       if (auto *S = dyn_cast<StoreInst>(&I)) {
         if (!is_contained(P.Stores, S) || !S->isSimple() ||
-            S->getMetadata(LLVMContext::MD_nontemporal) || S->getAlign() < Align(16))
+            S->getMetadata(LLVMContext::MD_nontemporal) ||
+            S->getAlign() < Align(16))
           return Reject("actual-b1-region-write");
       } else if (auto *L = dyn_cast<LoadInst>(&I)) {
         if (!is_contained(P.Reads, L) || !L->isSimple() ||
-            L->getMetadata(LLVMContext::MD_nontemporal) || L->getAlign() < Align(16))
+            L->getMetadata(LLVMContext::MD_nontemporal) ||
+            L->getAlign() < Align(16))
           return Reject("actual-b1-region-reader");
       } else if (auto *Call = dyn_cast<CallBase>(&I)) {
         auto *II = dyn_cast<IntrinsicInst>(Call);
@@ -2957,8 +3052,9 @@ buildCFGV2ActualB1Plan(Function &F, UniformityInfo &UI, DominatorTree &DT,
       if (!I.getType()->isVoidTy())
         for (User *U : I.users()) {
           auto *Outside = dyn_cast<Instruction>(U);
-          if (!Outside || (!InRegion(Outside) &&
-              (Outside->getParent() != P.Drain || Order[Outside] < Order[P.Join])))
+          if (!Outside ||
+              (!InRegion(Outside) && (Outside->getParent() != P.Drain ||
+                                      Order[Outside] < Order[P.Join])))
             return Reject("actual-b1-escaping-region-value");
           if (!InRegion(Outside) && !is_contained(P.Escapes, &I))
             P.Escapes.push_back(&I);
@@ -2992,19 +3088,28 @@ buildCFGV2ActualB1Plan(Function &F, UniformityInfo &UI, DominatorTree &DT,
     for (unsigned G = 0; G != 6; ++G) {
       auto *Raw = P.Raw[S * 6 + G];
       auto *Resource = dyn_cast<IntrinsicInst>(Raw->getArgOperand(0));
-      if (!Resource || Resource->getIntrinsicID() != Intrinsic::amdgcn_make_buffer_rsrc ||
-          Resource->getArgOperand(0)->getType()->getPointerAddressSpace() != 1 ||
+      if (!Resource ||
+          Resource->getIntrinsicID() != Intrinsic::amdgcn_make_buffer_rsrc ||
+          Resource->getArgOperand(0)->getType()->getPointerAddressSpace() !=
+              1 ||
           !match(Resource->getArgOperand(1), m_Zero()) ||
           !match(Resource->getArgOperand(3), m_SpecificInt(131072)) ||
-          !match(Raw->getArgOperand(2), m_Zero()) || !match(Raw->getArgOperand(3), m_Zero()) ||
-          !Raw->getMetadata(LLVMContext::MD_alias_scope) || !Raw->getMetadata(LLVMContext::MD_noalias))
+          !match(Raw->getArgOperand(2), m_Zero()) ||
+          !match(Raw->getArgOperand(3), m_Zero()) ||
+          !Raw->getMetadata(LLVMContext::MD_alias_scope) ||
+          !Raw->getMetadata(LLVMContext::MD_noalias) ||
+          !UI.isUniformAtDef(Resource))
         return Reject("actual-b1-raw-resource");
       unsigned AB = G < 4 ? 0 : 1;
+      if (P.Resources[AB] && P.Resources[AB] != Resource)
+        return Reject("actual-b1-inconsistent-resource");
+      P.Resources[AB] = Resource;
       Value *Base = Resource->getArgOperand(0);
       auto *Flat = dyn_cast<LoadInst>(getUnderlyingObject(Base));
       int64_t Field = 0;
       if (!Flat || !Flat->getType()->isPointerTy() ||
-          GetPointerBaseWithConstantOffset(Flat->getPointerOperand(), Field, DL) != F.getArg(0) ||
+          GetPointerBaseWithConstantOffset(Flat->getPointerOperand(), Field,
+                                           DL) != F.getArg(0) ||
           Field != (AB ? 96 : 88) || !UI.isUniformAtDef(Base) ||
           !DT.dominates(cast<Instruction>(Base), P.Raw[0]))
         return Reject("actual-b1-as1-provenance");
@@ -3018,20 +3123,23 @@ buildCFGV2ActualB1Plan(Function &F, UniformityInfo &UI, DominatorTree &DT,
       if (P.Bases[AB] && P.Bases[AB] != Base)
         return Reject("actual-b1-inconsistent-base");
       P.Bases[AB] = Base;
-      P.FlatBases[AB] = Flat;
       for (unsigned Lane = 0; Lane != 256; ++Lane) {
         CFGV2ActualB1Eval E(P, DL, Lane);
         auto Extent = E.get(Resource->getArgOperand(2));
         auto Offset = E.get(Raw->getArgOperand(1));
         auto BaseOff = E.pointer(Base, AS1);
-        uint64_t Expected = ((G < 4 ? 4 : 2) * (Lane >> 2) + (G < 4 ? G : G - 4)) * 256 +
-                            16 * (Lane & 3) + 64 * S;
-        if (!Extent || *Extent != APInt(Extent->getBitWidth(), AB ? 32768 : 65536) ||
-            !Offset || Offset->getBitWidth() != 32 || Offset->getZExtValue() != Expected ||
-            !BaseOff || *BaseOff || Expected + 15 >= (AB ? 32768 : 65536))
+        uint64_t Expected =
+            ((G < 4 ? 4 : 2) * (Lane >> 2) + (G < 4 ? G : G - 4)) * 256 +
+            16 * (Lane & 3) + 64 * S;
+        if (!Extent ||
+            *Extent != APInt(Extent->getBitWidth(), AB ? 32768 : 65536) ||
+            !Offset || Offset->getBitWidth() != 32 ||
+            Offset->getZExtValue() != Expected || !BaseOff || *BaseOff ||
+            Expected + 15 >= (AB ? 32768 : 65536))
           return Reject("actual-b1-extent-or-wrapping-offset");
-        auto Byte = E.pointer(P.Stores[S * 6 + G]->getPointerOperand(),
-                              getUnderlyingObject(P.Stores[S * 6 + G]->getPointerOperand()));
+        auto Byte = E.pointer(
+            P.Stores[S * 6 + G]->getPointerOperand(),
+            getUnderlyingObject(P.Stores[S * 6 + G]->getPointerOperand()));
         uint64_t Row = (G < 4 ? 4 : 2) * (Lane >> 2) + (G < 4 ? G : G - 4);
         if (!Byte || *Byte != (G < 4 ? 0 : 16384) + ckB128Byte(Row, Lane & 3))
           return Reject("actual-b1-writer-map");
@@ -3049,7 +3157,8 @@ buildCFGV2ActualB1Plan(Function &F, UniformityInfo &UI, DominatorTree &DT,
         return Reject("actual-b1-payload-source");
       if (Raw->getNumUses() != (S == 3 ? 2 : 1))
         return Reject("actual-b1-extra-payload-use");
-      auto *Tile = dyn_cast<GlobalVariable>(getUnderlyingObject(Store->getPointerOperand()));
+      auto *Tile = dyn_cast<GlobalVariable>(
+          getUnderlyingObject(Store->getPointerOperand()));
       if (!Tile || Tile->getAddressSpace() != 3 || (P.Tile && P.Tile != Tile))
         return Reject("actual-b1-tile-alias");
       P.Tile = Tile;
@@ -3058,7 +3167,8 @@ buildCFGV2ActualB1Plan(Function &F, UniformityInfo &UI, DominatorTree &DT,
       return Reject("actual-b1-publication-window");
     std::array<LoadInst *, 12> Sites{};
     for (LoadInst *Read : ArrayRef(P.Reads).slice(S * 12, 12)) {
-      if (Order[Read] <= Order[Publish] || Order[Read] >= Order[P.Barriers[3 * S + 1]])
+      if (Order[Read] <= Order[Publish] ||
+          Order[Read] >= Order[P.Barriers[3 * S + 1]])
         return Reject("actual-b1-reader-lifetime");
       std::optional<unsigned> Site;
       for (unsigned Q = 0; Q != 12; ++Q) {
@@ -3080,8 +3190,11 @@ buildCFGV2ActualB1Plan(Function &F, UniformityInfo &UI, DominatorTree &DT,
       unsigned Mask = 0;
       for (User *U : Read->users()) {
         auto *Extract = dyn_cast<ExtractElementInst>(U);
-        auto *Index = Extract ? dyn_cast<ConstantInt>(Extract->getIndexOperand()) : nullptr;
-        if (!Index || Index->getZExtValue() >= 4 || (Mask & (1U << Index->getZExtValue())))
+        auto *Index = Extract
+                          ? dyn_cast<ConstantInt>(Extract->getIndexOperand())
+                          : nullptr;
+        if (!Index || Index->getZExtValue() >= 4 ||
+            (Mask & (1U << Index->getZExtValue())))
           return Reject("actual-b1-extra-reader-use");
         Mask |= 1U << Index->getZExtValue();
       }
@@ -3098,13 +3211,54 @@ buildCFGV2ActualB1Plan(Function &F, UniformityInfo &UI, DominatorTree &DT,
               Order[Use] <= Order[P.Barriers[3 * S + 1]])
             return Reject("actual-b1-early-reader-observer");
         }
-      P.Pairs.push_back({{Sites[Q], Sites[Q + 1]}, S, Q < 8 ? Q / 2 : (Q - 8) / 2, Q >= 8});
+      P.Pairs.push_back(
+          {{Sites[Q], Sites[Q + 1]}, S, Q < 8 ? Q / 2 : (Q - 8) / 2, Q >= 8});
     }
   }
+  auto TileRange = P.Tile ? P.Tile->getAbsoluteSymbolRange() : std::nullopt;
   if (!P.Tile || DL.isNonIntegralPointerType(P.Tile->getType()) ||
       DL.getTypeAllocSize(P.Tile->getValueType()) != 24576 ||
-      P.Tile->getAlign().valueOrOne() < Align(16))
+      P.Tile->getAlign().valueOrOne() < Align(16) || !TileRange ||
+      !TileRange->isSingleElement() || !TileRange->getLower().isZero())
     return Reject("actual-b1-tile-size");
+  for (Instruction &I : instructions(F))
+    for (Value *Op : I.operands())
+      if (Op->getType()->isPointerTy())
+        if (auto *GV = dyn_cast<GlobalVariable>(getUnderlyingObject(Op)))
+          if (GV->getAddressSpace() == 3 && GV != P.Tile)
+            return Reject("actual-b1-mixed-lds-global");
+  if (!P.Resources[0] || !P.Resources[1] ||
+      P.Resources[0]->getNumUses() != 16 || P.Resources[1]->getNumUses() != 8 ||
+      P.Resources[0]->getParent() != P.Preheader ||
+      P.Resources[1]->getParent() != P.Preheader ||
+      Order[P.Resources[0]] >= Order[P.Raw[0]])
+    return Reject("actual-b1-resource-identity");
+  auto *BExtentShift =
+      dyn_cast<BinaryOperator>(P.Resources[1]->getArgOperand(2));
+  auto *BExtentAdd = BExtentShift
+                         ? dyn_cast<BinaryOperator>(BExtentShift->getOperand(0))
+                         : nullptr;
+  if (!BExtentShift || BExtentShift->getOpcode() != Instruction::AShr ||
+      !BExtentShift->isExact() ||
+      !match(BExtentShift->getOperand(1), m_SpecificInt(32)) || !BExtentAdd ||
+      BExtentAdd->getOpcode() != Instruction::Add || !BExtentAdd->hasOneUse() ||
+      !BExtentShift->hasOneUse() || BExtentAdd->getParent() != P.Preheader ||
+      BExtentShift->getParent() != P.Preheader ||
+      !(Order[P.Raw[0]] < Order[BExtentAdd] &&
+        Order[BExtentAdd] < Order[BExtentShift] &&
+        Order[BExtentShift] < Order[P.Resources[1]]))
+    return Reject("actual-b1-b-extent-motion");
+  P.BExtentMotion = {BExtentAdd, BExtentShift, P.Resources[1]};
+  SmallPtrSet<Instruction *, 3> Motion;
+  Motion.insert(P.BExtentMotion.begin(), P.BExtentMotion.end());
+  for (Instruction *I : P.BExtentMotion) {
+    if (!isSafeToSpeculativelyExecute(I))
+      return Reject("actual-b1-b-extent-motion-effect");
+    for (Value *Op : I->operands())
+      if (auto *Dependency = dyn_cast<Instruction>(Op))
+        if (!Motion.contains(Dependency) && !DT.dominates(Dependency, P.Raw[0]))
+          return Reject("actual-b1-b-extent-motion-dependency");
+  }
   // Specialize only common-prefix scalar values proved constant for every
   // workitem under the same checked B1 predicate. Do not keep the classic
   // runtime strides/trip calculation live throughout the direct version.
@@ -3134,8 +3288,76 @@ buildCFGV2ActualB1Plan(Function &F, UniformityInfo &UI, DominatorTree &DT,
   return P;
 }
 
-static bool proveCFGV2ActualB1Shuffle(Function &F,
-                                     const CFGV2ActualB1Plan &P) {
+// The shared choices change prefix operands, but not its CFG or effects. Prove
+// that every entry path is finite and reconverges at the insertion block. A
+// geometry failure can then bypass every new collective safely.
+static bool proveCFGV2ActualB1PrefixParticipation(Function &F,
+                                                  const CFGV2ActualB1Plan &P,
+                                                  PostDominatorTree &PDT) {
+  if (!P.Preheader || !P.Raw[0] ||
+      !PDT.dominates(P.Preheader, &F.getEntryBlock()))
+    return false;
+  auto SafePrefixInstruction = [&](Instruction &I) {
+    if (isa<PHINode>(I) || isa<CondBrInst, UncondBrInst>(I))
+      return true;
+    if (auto *L = dyn_cast<LoadInst>(&I))
+      return L->isSimple() && L->getPointerAddressSpace() == 4;
+    if (isa<StoreInst>(I) || isa<FenceInst>(I) || isa<AllocaInst>(I) ||
+        I.isAtomic())
+      return false;
+    if (auto *CB = dyn_cast<CallBase>(&I)) {
+      auto *II = dyn_cast<IntrinsicInst>(CB);
+      if (!II)
+        return false;
+      switch (II->getIntrinsicID()) {
+      case Intrinsic::experimental_noalias_scope_decl:
+      case Intrinsic::amdgcn_workgroup_id_x:
+      case Intrinsic::amdgcn_workgroup_id_z:
+      case Intrinsic::amdgcn_workitem_id_x:
+      case Intrinsic::amdgcn_readfirstlane:
+      case Intrinsic::amdgcn_rcp:
+      case Intrinsic::amdgcn_make_buffer_rsrc:
+        return true;
+      default:
+        return !II->isConvergent() && !II->mayReadOrWriteMemory() &&
+               !II->mayHaveSideEffects();
+      }
+    }
+    return !I.mayReadOrWriteMemory() && !I.mayHaveSideEffects();
+  };
+  for (Instruction &I : *P.Preheader) {
+    if (&I == P.Raw[0])
+      break;
+    if (!SafePrefixInstruction(I))
+      return false;
+  }
+  DenseMap<BasicBlock *, unsigned> State;
+  auto Visit = [&](auto &&Self, BasicBlock *BB) -> bool {
+    if (BB == P.Preheader)
+      return true;
+    unsigned &S = State[BB];
+    if (S == 1)
+      return false;
+    if (S == 2)
+      return true;
+    S = 1;
+    Instruction *Br = BB->getTerminator();
+    if (!isa<CondBrInst, UncondBrInst>(Br) ||
+        (isa<CondBrInst>(Br) && Br->getNumSuccessors() != 2))
+      return false;
+    for (Instruction &I : *BB)
+      if (!SafePrefixInstruction(I))
+        return false;
+    for (BasicBlock *Succ : successors(BB))
+      if (!Self(Self, Succ))
+        return false;
+    S = 2;
+    return true;
+  };
+  return Visit(Visit, &F.getEntryBlock());
+}
+
+static bool proveCFGV2ActualB1Shuffle(Function &F, const CFGV2ActualB1Plan &P) {
   // Each epoch overwrites every byte that its readers can observe. Therefore
   // no native-layout GEMM byte can leak across the shared epilogue join.
   const DataLayout &DL = F.getDataLayout();
@@ -3143,8 +3365,7 @@ static bool proveCFGV2ActualB1Shuffle(Function &F,
   std::array<unsigned, 6144> Writers{}, Readers{};
   bool Started = false;
   auto Complete = [&]() {
-    return llvm::count(Writers, 1U) == 4096 &&
-           llvm::count(Readers, 1U) == 4096;
+    return llvm::count(Writers, 1U) == 4096 && llvm::count(Readers, 1U) == 4096;
   };
   for (Instruction &I : instructions(F)) {
     if (&I == P.Join)
@@ -3256,21 +3477,26 @@ static bool proveCFGV2ActualB1Transport(const CFGV2ActualB1Plan &P) {
       unsigned Group = (Pair.IsB ? 4 : 0) + (Row & (Pair.IsB ? 1 : 3));
       std::array<unsigned, 4> Planes{};
       for (unsigned J = 0; J != 4; ++J) {
-        unsigned Plane = Group * 4096 + (Producer >> 6) * Layout->getFootprintBytes() +
+        unsigned Plane = Group * 4096 +
+                         (Producer >> 6) * Layout->getFootprintBytes() +
                          ((Producer >> 2) & 15) * *Layout->getByteOffset(4, 0) +
                          *Layout->getByteOffset(0, J);
         if (Plane % 16 || Plane + 15 >= 24576)
           return false;
         Planes[J] = Plane;
         for (unsigned U = 0; U != 4; ++U)
-          if (Native[(Plane + 4 * U) / 4] != int((Group * 256 + (Producer & ~3U) + U) * 4 + J))
+          if (Native[(Plane + 4 * U) / 4] !=
+              int((Group * 256 + (Producer & ~3U) + U) * 4 + J))
             return false;
         for (unsigned K = 0; K != 2; ++K) {
           unsigned Source = Producer + K;
           unsigned Old = ckB128ReaderByte(T, Q + K) + 4 * J;
-          unsigned OldRow = (Group < 4 ? 4 : 2) * (Source >> 2) + (Group < 4 ? Group : Group - 4);
-          if (Old != (Group < 4 ? 0 : 16384) + ckB128Byte(OldRow, Source & 3) + 4 * J ||
-              Native[(Plane + 4 * ((K0 & 2) + K)) / 4] != int((Group * 256 + Source) * 4 + J))
+          unsigned OldRow = (Group < 4 ? 4 : 2) * (Source >> 2) +
+                            (Group < 4 ? Group : Group - 4);
+          if (Old != (Group < 4 ? 0 : 16384) + ckB128Byte(OldRow, Source & 3) +
+                         4 * J ||
+              Native[(Plane + 4 * ((K0 & 2) + K)) / 4] !=
+                  int((Group * 256 + Source) * 4 + J))
             return false;
         }
       }
@@ -3283,10 +3509,33 @@ static bool proveCFGV2ActualB1Transport(const CFGV2ActualB1Plan &P) {
 }
 
 static void applyCFGV2ActualB1(Function &F, const CFGV2ActualB1Plan &P) {
-  // Every fallible proof precedes this commit point. Scope declarations are
-  // before the split and dominate both versions; their metadata stays intact.
+  // Every fallible proof precedes this commit point. Bind each original record
+  // use to one shared choice before any version, guard, or producer is built.
+  std::array<Value *, 7> SharedIntegerChoices{};
+  for (unsigned I = 0; I != P.IntegerRoots.size(); ++I) {
+    const auto &Root = P.IntegerRoots[I];
+    IRBuilder<> Normalize(Root.Load->getNextNode());
+    auto *Choice = cast<FreezeInst>(Normalize.CreateFreeze(
+        Root.Load, "c2.i32.byte" + Twine(Root.Byte) + ".freeze"));
+    Root.Load->replaceUsesWithIf(Choice,
+                                 [&](Use &U) { return U.getUser() != Choice; });
+    SharedIntegerChoices[I] = Choice;
+  }
+
+  // Move the one accepted pure B-extent closure. Do not clone it or move a
+  // memory read. Both exact AS8 constructors now precede the admission seam.
+  for (Instruction *I : P.BExtentMotion)
+    I->moveBefore(P.Raw[0]->getIterator());
+  IRBuilder<> SnapshotBuilder(P.Raw[0]);
+  std::array<Value *, 2> Snapshots{
+      SnapshotBuilder.CreateFreeze(P.Resources[0], "c2.snapshot.a"),
+      SnapshotBuilder.CreateFreeze(P.Resources[1], "c2.snapshot.b")};
+
+  // Scope declarations are before the split and dominate both versions. Their
+  // metadata stays intact.
   BasicBlock *Prefix = P.Preheader;
-  BasicBlock *Classic = Prefix->splitBasicBlock(P.Raw[0], "ck.b1.classic.prefetch");
+  BasicBlock *Classic =
+      Prefix->splitBasicBlock(P.Raw[0], "ck.b1.classic.prefetch");
   BasicBlock *Epilogue = P.Drain->splitBasicBlock(P.Join, "ck.b1.epilogue");
   ValueToValueMapTy Map;
   for (const auto &[I, Value] : P.GuardedConstants)
@@ -3299,14 +3548,16 @@ static void applyCFGV2ActualB1(Function &F, const CFGV2ActualB1Plan &P) {
   }
   for (BasicBlock *BB : Fast)
     for (Instruction &I : *BB)
-      RemapInstruction(&I, Map, RF_IgnoreMissingLocals | RF_NoModuleLevelChanges);
+      RemapInstruction(&I, Map,
+                       RF_IgnoreMissingLocals | RF_NoModuleLevelChanges);
   for (Instruction *I : P.Escapes) {
     SmallVector<Use *, 8> Uses;
     for (Use &U : I->uses())
       if (auto *User = dyn_cast<Instruction>(U.getUser()))
         if (User->getParent() == Epilogue)
           Uses.push_back(&U);
-    auto *Phi = PHINode::Create(I->getType(), 2, "ck.b1.result", Epilogue->begin());
+    auto *Phi =
+        PHINode::Create(I->getType(), 2, "ck.b1.result", Epilogue->begin());
     Phi->addIncoming(I, P.Drain);
     Phi->addIncoming(cast<Value>(Map.lookup(I)), Fast[2]);
     for (Use *U : Uses)
@@ -3316,54 +3567,178 @@ static void applyCFGV2ActualB1(Function &F, const CFGV2ActualB1Plan &P) {
     auto It = Map.find(V);
     return It == Map.end() ? V : static_cast<Value *>(It->second);
   };
+
   IRBuilder<> Guard(Prefix->getTerminator());
-  Value *OK = Guard.getTrue();
-  auto Check = [&](Value *Condition) { OK = Guard.CreateAnd(OK, Condition); };
-  for (LoadInst *L : P.Fields) {
-    Value *Defined = Guard.CreateFreeze(L);
-    Check(Guard.CreateICmpEQ(Defined, ConstantInt::get(F.getContext(), P.Known.lookup(L))));
+  auto AndChain = [&](ArrayRef<Value *> Inputs, const Twine &Stem,
+                      const Twine &ResultName) -> Value * {
+    assert(!Inputs.empty());
+    Value *Result = Inputs.front();
+    for (unsigned I = 1; I != Inputs.size(); ++I)
+      Result = Guard.CreateAnd(Result, Inputs[I],
+                               I + 1 == Inputs.size() ? ResultName
+                                                      : Stem + "." + Twine(I));
+    return Result;
+  };
+
+  SmallVector<Value *, 10> IntegerChecks;
+  for (unsigned I = 0; I != P.IntegerRoots.size(); ++I) {
+    const auto &Root = P.IntegerRoots[I];
+    IntegerChecks.push_back(Guard.CreateICmpEQ(
+        SharedIntegerChoices[I], Guard.getInt32(Root.Required),
+        "c2.i32.byte" + Twine(Root.Byte) + ".eq"));
   }
-  // Existing freezes are independent choices for poison/undef input bytes.
-  // Bind their actual SSA choices as well as the raw record fields; a new
-  // freeze of a load is not evidence for an earlier freeze's chosen value.
-  for (const auto &[I, Value] : P.GuardedConstants)
-    if (isa<FreezeInst>(I))
-      Check(Guard.CreateICmpEQ(I, ConstantInt::get(F.getContext(), Value)));
-  for (unsigned AB = 0; AB != 2; ++AB) {
-    Value *Bits = Guard.CreatePtrToInt(Guard.CreateFreeze(P.FlatBases[AB]), Guard.getInt64Ty());
-    Check(Guard.CreateICmpEQ(Guard.CreateAnd(Bits, Guard.getInt64(15)), Guard.getInt64(0)));
-    Check(Guard.CreateICmpULE(Bits, Guard.getInt64((1ULL << 48) - (AB ? 32768 : 65536))));
-  }
-  auto *Dispatch = Intrinsic::getOrInsertDeclaration(F.getParent(), Intrinsic::amdgcn_dispatch_ptr);
-  Value *Packet = Guard.CreateCall(Dispatch, {}, "ck.b1.packet");
-  SmallVector<Value *, 5> Words;
-  for (unsigned Byte : {4U, 8U, 12U, 16U, 20U})
-    Words.push_back(Guard.CreateAlignedLoad(Guard.getInt32Ty(),
-        Guard.CreateGEP(Guard.getInt8Ty(), Packet, Guard.getInt64(Byte)), Align(4)));
-  Check(Guard.CreateICmpEQ(Words[0], Guard.getInt32(65792)));
-  Check(Guard.CreateICmpEQ(Guard.CreateAnd(Words[1], Guard.getInt32(65535)), Guard.getInt32(1)));
-  for (unsigned N = 2; N != 5; ++N)
-    Check(Guard.CreateICmpEQ(Words[N], Guard.getInt32(N == 2 ? 256 : 1)));
-  // The packet domain implies group IDs zero. Keep explicit ID checks to bind
-  // the original source expressions used by this conditional proof.
-  for (Instruction &I : instructions(F))
-    if (auto *II = dyn_cast<IntrinsicInst>(&I))
-      if ((II->getIntrinsicID() == Intrinsic::amdgcn_workgroup_id_x ||
-           II->getIntrinsicID() == Intrinsic::amdgcn_workgroup_id_z) &&
-          II->getParent() == &F.getEntryBlock())
-        Check(Guard.CreateICmpEQ(Guard.CreateFreeze(II), Guard.getInt32(0)));
+  IntegerChecks.push_back(
+      Guard.CreateICmpEQ(P.NChoice, Guard.getInt32(128), "c2.n.fr.eq"));
+  IntegerChecks.push_back(
+      Guard.CreateICmpEQ(P.GroupIDs[0], Guard.getInt32(0), "c2.group.z.eq"));
+  IntegerChecks.push_back(
+      Guard.CreateICmpEQ(P.GroupIDs[1], Guard.getInt32(0), "c2.group.x.eq"));
+  Value *IntegerEligibility =
+      AndChain(IntegerChecks, "c2.integer.and", "c2.integer.eligibility");
+
+  auto CheckResource = [&](Value *Snapshot, unsigned AB) -> Value * {
+    StringRef Name = AB ? "b" : "a";
+    uint64_t Extent = AB ? 32768 : 65536;
+    Value *Bits = Guard.CreatePtrToInt(Snapshot, Guard.getInt128Ty(),
+                                       "c2.resource." + Name + ".bits");
+    Value *Base = Guard.CreateAnd(
+        Bits,
+        ConstantInt::get(Guard.getInt128Ty(), APInt::getLowBitsSet(128, 48)),
+        "c2.resource." + Name + ".base");
+    Value *Aligned = Guard.CreateICmpEQ(
+        Guard.CreateAnd(Base, ConstantInt::get(Guard.getInt128Ty(), 15)),
+        ConstantInt::get(Guard.getInt128Ty(), 0),
+        "c2.resource." + Name + ".aligned");
+    Value *InAddressRange = Guard.CreateICmpULE(
+        Base, ConstantInt::get(Guard.getInt128Ty(), (1ULL << 48) - Extent),
+        "c2.resource." + Name + ".range");
+    Value *Stride =
+        Guard.CreateTrunc(Guard.CreateLShr(Bits, 48), Guard.getInt16Ty(),
+                          "c2.resource." + Name + ".stride");
+    Value *StrideOK = Guard.CreateICmpEQ(Stride, Guard.getInt16(0),
+                                         "c2.resource." + Name + ".stride.eq");
+    Value *ObservedExtent =
+        Guard.CreateTrunc(Guard.CreateLShr(Bits, 64), Guard.getInt32Ty(),
+                          "c2.resource." + Name + ".extent");
+    Value *ExtentOK = Guard.CreateICmpEQ(ObservedExtent, Guard.getInt32(Extent),
+                                         "c2.resource." + Name + ".extent.eq");
+    Value *Configuration =
+        Guard.CreateTrunc(Guard.CreateLShr(Bits, 96), Guard.getInt32Ty(),
+                          "c2.resource." + Name + ".configuration");
+    Value *ConfigurationOK =
+        Guard.CreateICmpEQ(Configuration, Guard.getInt32(0x20000),
+                           "c2.resource." + Name + ".configuration.eq");
+    SmallVector<Value *, 5> Checks{Aligned, InAddressRange, StrideOK, ExtentOK,
+                                   ConfigurationOK};
+    return AndChain(Checks, "c2.resource." + Name + ".and",
+                    "c2.resource." + Name + ".ok");
+  };
+  Value *ResourceA = CheckResource(Snapshots[0], 0);
+  Value *ResourceB = CheckResource(Snapshots[1], 1);
+  Value *ResourcesEligibility =
+      Guard.CreateAnd(ResourceA, ResourceB, "c2.resources.eligibility");
+  Value *LocalEligibility =
+      Guard.CreateAnd(IntegerEligibility, ResourcesEligibility,
+                      "c2.local.complete.eligibility");
+
+  auto *Dispatch = Intrinsic::getOrInsertDeclaration(
+      F.getParent(), Intrinsic::amdgcn_dispatch_ptr);
+  Value *Packet = Guard.CreateCall(Dispatch, {}, "c2.geometry.packet");
+  auto GeometryField = [&](unsigned Byte, Type *Ty, uint64_t Required,
+                           Align Alignment, const Twine &Name) {
+    Value *Pointer =
+        Guard.CreateGEP(Guard.getInt8Ty(), Packet, Guard.getInt64(Byte));
+    Value *Field = Guard.CreateAlignedLoad(Ty, Pointer, Alignment,
+                                           "c2.geometry." + Name + ".value");
+    return Guard.CreateICmpEQ(Field, ConstantInt::get(Ty, Required),
+                              "c2.geometry." + Name);
+  };
+  SmallVector<Value *, 6> GeometryChecks{
+      GeometryField(4, Guard.getInt16Ty(), 256, Align(2), "wg.x"),
+      GeometryField(6, Guard.getInt16Ty(), 1, Align(2), "wg.y"),
+      GeometryField(8, Guard.getInt16Ty(), 1, Align(2), "wg.z"),
+      GeometryField(12, Guard.getInt32Ty(), 256, Align(4), "grid.x"),
+      GeometryField(16, Guard.getInt32Ty(), 1, Align(4), "grid.y"),
+      GeometryField(20, Guard.getInt32Ty(), 1, Align(4), "grid.z")};
+  Value *GeometryEligibility =
+      AndChain(GeometryChecks, "c2.geometry.and", "c2.geometry.eligibility");
+
+  auto *VoteType = ArrayType::get(Guard.getInt32Ty(), 4);
+  auto *Votes = new GlobalVariable(
+      *F.getParent(), VoteType, false, GlobalValue::InternalLinkage,
+      PoisonValue::get(VoteType),
+      Twine("llvm.amdgcn.kernel.") + F.getName() + ".c2.votes", nullptr,
+      GlobalVariable::NotThreadLocal, AMDGPUAS::LOCAL_ADDRESS);
+  Votes->setAlignment(Align(16));
+  Type *LocalIntPtr =
+      F.getDataLayout().getIntPtrType(F.getContext(), AMDGPUAS::LOCAL_ADDRESS);
+  auto *VoteMin = ConstantAsMetadata::get(ConstantInt::get(LocalIntPtr, 24576));
+  auto *VoteMax = ConstantAsMetadata::get(ConstantInt::get(LocalIntPtr, 24577));
+  Votes->setMetadata(LLVMContext::MD_absolute_symbol,
+                     MDNode::get(F.getContext(), {VoteMin, VoteMax}));
+
+  BasicBlock *Agreement =
+      BasicBlock::Create(F.getContext(), "c2.agreement", &F, Classic);
+  BasicBlock *VoteWrite =
+      BasicBlock::Create(F.getContext(), "c2.agreement.write", &F, Classic);
+  BasicBlock *VotePublish =
+      BasicBlock::Create(F.getContext(), "c2.agreement.publish", &F, Classic);
   Prefix->getTerminator()->eraseFromParent();
-  CondBrInst::Create(OK, Fast[0], Classic, Prefix);
+  CondBrInst::Create(GeometryEligibility, Agreement, Classic, Prefix);
+
+  IRBuilder<> Agree(Agreement);
+  Value *Wave = Agree.CreateLShr(P.ThreadID, 6, "c2.agreement.wave");
+  Value *Lane =
+      Agree.CreateAnd(P.ThreadID, Agree.getInt32(63), "c2.agreement.lane");
+  Value *Ballot =
+      Agree.CreateIntrinsic(Intrinsic::amdgcn_ballot, Agree.getInt64Ty(),
+                            {LocalEligibility}, nullptr, "c2.agreement.ballot");
+  Value *WavePass = Agree.CreateICmpEQ(Ballot, Agree.getInt64(UINT64_MAX),
+                                       "c2.agreement.wave.pass");
+  Value *Vote =
+      Agree.CreateZExt(WavePass, Agree.getInt32Ty(), "c2.agreement.vote");
+  Value *Leader =
+      Agree.CreateICmpEQ(Lane, Agree.getInt32(0), "c2.agreement.leader");
+  Agree.CreateCondBr(Leader, VoteWrite, VotePublish);
+
+  IRBuilder<> Write(VoteWrite);
+  Value *Slot = Write.CreateInBoundsGEP(
+      VoteType, Votes, {Write.getInt32(0), Wave}, "c2.agreement.slot");
+  Write.CreateAlignedStore(Vote, Slot, Align(4));
+  Write.CreateBr(VotePublish);
+
+  IRBuilder<> Publish(VotePublish);
+  const auto Scope = F.getContext().getOrInsertSyncScopeID("workgroup");
+  Publish.CreateFence(AtomicOrdering::Release, Scope);
+  Publish.CreateIntrinsic(Intrinsic::amdgcn_s_barrier, {});
+  Publish.CreateFence(AtomicOrdering::Acquire, Scope);
+  std::array<Value *, 4> VoteValues{};
+  for (unsigned I = 0; I != VoteValues.size(); ++I) {
+    Value *Pointer = Publish.CreateInBoundsGEP(
+        VoteType, Votes, {Publish.getInt32(0), Publish.getInt32(I)});
+    VoteValues[I] = Publish.CreateAlignedLoad(Publish.getInt32Ty(), Pointer,
+                                              Align(I == 0   ? 16
+                                                    : I == 2 ? 8
+                                                             : 4),
+                                              "c2.agreement.vote." + Twine(I));
+  }
+  Value *FirstPair =
+      Publish.CreateAnd(VoteValues[0], VoteValues[1], "c2.agreement.and.0");
+  Value *SecondPair =
+      Publish.CreateAnd(VoteValues[2], VoteValues[3], "c2.agreement.and.1");
+  Value *AllVotes =
+      Publish.CreateAnd(FirstPair, SecondPair, "c2.agreement.all");
+  Value *AgreedEligibility = Publish.CreateICmpNE(AllVotes, Publish.getInt32(0),
+                                                  "c2.agreed.eligibility");
+  Publish.CreateCondBr(AgreedEligibility, Fast[0], Classic);
+
   F.removeFnAttr("amdgpu-no-dispatch-ptr");
   F.addFnAttr("amdgpu-waves-per-eu", "2,2");
-  auto *Direct = Intrinsic::getOrInsertDeclaration(F.getParent(), Intrinsic::amdgcn_global_load_lds_base);
+  F.addFnAttr("amdgpu-lds-size", "24592");
+  auto *Direct = Intrinsic::getOrInsertDeclaration(
+      F.getParent(), Intrinsic::amdgcn_gfx90a_as8_global_load_lds_x4);
   auto Layout = *DirectLDSLayout::create("gfx90a", 64, 16);
-  Value *TID = nullptr;
-  for (Instruction &I : instructions(F))
-    if (auto *II = dyn_cast<IntrinsicInst>(&I))
-      if (II->getIntrinsicID() == Intrinsic::amdgcn_workitem_id_x && II->getParent() == Prefix)
-        TID = II;
-  assert(TID && "preflight established the dominating original thread ID");
+  Value *TID = P.ThreadID;
   SmallVector<CFGV2B128Pair, 24> Pairs;
   for (auto Pair : P.Pairs) {
     for (auto &Read : Pair.Reads)
@@ -3372,25 +3747,31 @@ static void applyCFGV2ActualB1(Function &F, const CFGV2ActualB1Plan &P) {
   }
   for (unsigned S = 0; S != 4; ++S) {
     auto *Wait = cast<IntrinsicInst>(Mapped(P.PublicationWaits[S]));
-    Wait->setArgOperand(0, ConstantInt::get(Wait->getArgOperand(0)->getType(), 112));
+    Wait->setArgOperand(
+        0, ConstantInt::get(Wait->getArgOperand(0)->getType(), 112));
     IRBuilder<> B(cast<Instruction>(Mapped(P.Stores[S * 6])));
     for (unsigned G = 0; G != 6; ++G) {
-      // The complete original i32 expression was proved lane-by-lane above.
-      // Rematerialize that same non-wrapping B1 offset here, instead of
-      // carrying the classic loop's dynamic stride/cursor SSA into this path.
-      Value *Row = B.CreateAdd(B.CreateMul(B.CreateLShr(TID, 2),
-                                           B.getInt32(G < 4 ? 4 : 2)),
-                                B.getInt32(G < 4 ? G : G - 4));
-      Value *Offset = B.CreateAdd(B.CreateMul(Row, B.getInt32(256)),
-          B.CreateAdd(B.CreateMul(B.CreateAnd(TID, B.getInt32(3)),
-                                   B.getInt32(16)), B.getInt32(64 * S)));
-      Value *Wave = B.CreateUDiv(TID, B.getInt32(64));
-      Value *LDSOffset = B.CreateAdd(B.CreateMul(Wave, B.getInt32(Layout.getFootprintBytes())), B.getInt32(4096 * G));
-      Value *Scalar = B.CreateIntrinsic(Intrinsic::amdgcn_readfirstlane, {B.getInt32Ty()}, {LDSOffset});
+      // The preflight proves this late expression equal to the exact original
+      // raw i32 offset for every admitted lane, with no wrap and full range.
+      Value *Row = B.CreateAdd(
+          B.CreateMul(B.CreateLShr(TID, 2), B.getInt32(G < 4 ? 4 : 2)),
+          B.getInt32(G < 4 ? G : G - 4));
+      Value *Offset =
+          B.CreateAdd(B.CreateMul(Row, B.getInt32(256)),
+                      B.CreateAdd(B.CreateMul(B.CreateAnd(TID, B.getInt32(3)),
+                                              B.getInt32(16)),
+                                  B.getInt32(64 * S)));
+      Value *WaveBase = B.CreateUDiv(TID, B.getInt32(64));
+      Value *LDSOffset = B.CreateAdd(
+          B.CreateMul(WaveBase, B.getInt32(Layout.getFootprintBytes())),
+          B.getInt32(4096 * G));
+      Value *Scalar = B.CreateIntrinsic(Intrinsic::amdgcn_readfirstlane,
+                                        {B.getInt32Ty()}, {LDSOffset});
       Value *Dst = B.CreateGEP(B.getInt8Ty(), P.Tile, Scalar);
       // Never copy global-only alias metadata to this mixed read/write call.
-      B.CreateCall(Direct, {Mapped(P.Bases[G < 4 ? 0 : 1]), Offset, Dst,
-                            B.getInt32(16), B.getInt32(0)});
+      B.CreateCall(Direct,
+                   {Snapshots[G < 4 ? 0 : 1], Dst, B.getInt32(16), Offset,
+                    B.getInt32(0), B.getInt32(0), B.getInt32(0)});
     }
   }
   remapCFGV2B128Pairs(P.Tile, Pairs);
@@ -3408,7 +3789,7 @@ static void applyCFGV2ActualB1(Function &F, const CFGV2ActualB1Plan &P) {
 // Compute the prospective budget without changing the original module,
 // function, attributes, declarations, or metadata on a rejected transaction.
 static bool checkCFGV2ActualB1Resources(Function &F, const GCNSubtarget &ST,
-                                       StringRef &Reason) {
+                                        StringRef &Reason) {
   const auto Group = ST.getFlatWorkGroupSizes(F);
   auto LDS = F.getFnAttribute("amdgpu-lds-size");
   auto Waves = F.getFnAttribute("amdgpu-waves-per-eu");
@@ -3425,11 +3806,12 @@ static bool checkCFGV2ActualB1Resources(Function &F, const GCNSubtarget &ST,
   errs() << "AMDGPU-DIRECT-LDS-ACTUAL-B1-ORIGINAL-RESOURCE {\"function\":\""
          << F.getName() << "\",\"workgroup_min\":" << Group.first
          << ",\"workgroup_max\":" << Group.second << ",\"lds_bytes\":24576,"
-         << "\"requested_min\":" << Requested.first << ",\"requested_max\":"
-         << Requested.second << ",\"nonregister_min\":" << NonRegister.first
+         << "\"requested_min\":" << Requested.first
+         << ",\"requested_max\":" << Requested.second
+         << ",\"nonregister_min\":" << NonRegister.first
          << ",\"nonregister_max\":" << NonRegister.second
-         << ",\"effective_min\":" << Effective.first << ",\"effective_max\":"
-         << Effective.second << "}\n";
+         << ",\"effective_min\":" << Effective.first
+         << ",\"effective_max\":" << Effective.second << "}\n";
   if (Effective != std::pair(2U, 2U)) {
     Reason = "actual-b1-original-request-not-exact-two";
     return false;
@@ -3437,8 +3819,9 @@ static bool checkCFGV2ActualB1Resources(Function &F, const GCNSubtarget &ST,
   Module Private("ck.b1.resource", F.getContext());
   Private.setDataLayout(F.getDataLayout());
   Private.setTargetTriple(F.getParent()->getTargetTriple());
-  Function *View = Function::Create(F.getFunctionType(), GlobalValue::ExternalLinkage,
-                                    "ck.b1.resource", Private);
+  Function *View =
+      Function::Create(F.getFunctionType(), GlobalValue::ExternalLinkage,
+                       "ck.b1.resource", Private);
   View->copyAttributesFrom(&F);
   View->setVisibility(GlobalValue::DefaultVisibility);
   View->setLinkage(GlobalValue::PrivateLinkage);
@@ -3446,6 +3829,7 @@ static bool checkCFGV2ActualB1Resources(Function &F, const GCNSubtarget &ST,
   View->setCallingConv(F.getCallingConv());
   View->removeFnAttr("amdgpu-no-dispatch-ptr");
   View->addFnAttr("amdgpu-waves-per-eu", "2,2");
+  View->addFnAttr("amdgpu-lds-size", "24592");
   ValueToValueMapTy Map;
   for (auto [OldArg, NewArg] : zip(F.args(), View->args()))
     Map[&OldArg] = &NewArg;
@@ -3457,21 +3841,29 @@ static bool checkCFGV2ActualB1Resources(Function &F, const GCNSubtarget &ST,
   }
   for (BasicBlock *BB : Blocks)
     for (Instruction &I : *BB)
-      RemapInstruction(&I, Map, RF_IgnoreMissingLocals | RF_NoModuleLevelChanges);
+      RemapInstruction(&I, Map,
+                       RF_IgnoreMissingLocals | RF_NoModuleLevelChanges);
   const auto Fresh = checkCFGV2Resources(*View, ST);
   errs() << "AMDGPU-DIRECT-LDS-ACTUAL-B1-PROSPECTIVE-RESOURCE {\"accepted\":"
-         << (Fresh.Accepted ? "true" : "false") << ",\"reason\":\"" << Fresh.Reason
-         << "\",\"sgpr_budget\":" << Fresh.Facts.SGPRBudget.value_or(0)
-         << ",\"vector_budget\":" << Fresh.Facts.VectorBudget.value_or(0) << "}\n";
+         << (Fresh.Accepted ? "true" : "false") << ",\"reason\":\""
+         << Fresh.Reason << "\",\"lds_bytes\":24592,\"vote_bytes\":16,"
+         << "\"sgpr_budget\":" << Fresh.Facts.SGPRBudget.value_or(0)
+         << ",\"vector_budget\":" << Fresh.Facts.VectorBudget.value_or(0)
+         << "}\n";
   if (!Fresh.Accepted)
     Reason = Fresh.Reason;
   return Fresh.Accepted;
 }
 
 static bool runCFGV2ActualB1(Function &F, UniformityInfo &UI, DominatorTree &DT,
-                            const GCNSubtarget &ST, bool DAG) {
+                             PostDominatorTree &PDT, const GCNSubtarget &ST,
+                             bool DAG) {
   StringRef Reason;
   auto Plan = buildCFGV2ActualB1Plan(F, UI, DT, ST, DAG, Reason);
+  if (Plan && !proveCFGV2ActualB1PrefixParticipation(F, *Plan, PDT)) {
+    Reason = "actual-b1-prefix-participation";
+    Plan.reset();
+  }
   if (Plan && !proveCFGV2ActualB1Transport(*Plan)) {
     Reason = "actual-b1-transport-footprint";
     Plan.reset();
@@ -3486,19 +3878,31 @@ static bool runCFGV2ActualB1(Function &F, UniformityInfo &UI, DominatorTree &DT,
     DirectLDSRegionCostFacts Unknown;
     auto Cost = evaluateDirectLDSRegionCost(Unknown);
     Selected = Resources && allowsDirectLDSUnknownCostExperiment(
-        DirectLDSCFGV2Atomic, DirectLDSCFGV2AllowUnknownCost, Cost.Reason);
+                                DirectLDSCFGV2Atomic,
+                                DirectLDSCFGV2AllowUnknownCost, Cost.Reason);
     if (Resources && !Selected)
       Reason = "actual-b1-unknown-cost-needs-override";
   }
-  if (Selected)
+  bool FinalIRResourceGate = false;
+  if (Selected) {
     applyCFGV2ActualB1(F, *Plan);
+    const auto Final = checkCFGV2Resources(F, ST);
+    FinalIRResourceGate = Final.Accepted && Final.LDSBytes == 24592;
+    if (!FinalIRResourceGate)
+      report_fatal_error(Twine("actual B1 final resource invariant failed: ") +
+                         Final.Reason);
+  }
   errs() << "AMDGPU-DIRECT-LDS-ACTUAL-B1 {\"function\":\"" << F.getName()
-         << "\",\"legal\":" << (Plan ? "true" : "false")
-         << ",\"reason\":\"" << Reason << "\",\"ir_changed\":"
-         << (Selected ? "true" : "false")
+         << "\",\"legal\":" << (Plan ? "true" : "false") << ",\"reason\":\""
+         << Reason << "\",\"ir_changed\":" << (Selected ? "true" : "false")
          << ",\"producers\":" << (Plan ? 24 : 0)
          << ",\"pairs\":" << (Plan ? 24 : 0)
-         << ",\"cost_status\":\"unknown\",\"final_resources\":\"unproved\"}\n";
+         << ",\"agreement\":\"g1-g2-and-256\",\"vote_bytes\":16,"
+         << "\"cost_status\":\"unknown\",\"final_ir_resource_gate\":"
+         << (FinalIRResourceGate ? "true" : "false")
+         << ",\"final_allocation\":\"unproved\","
+            "\"actual_residency\":\"unproved\","
+            "\"spill_freedom\":\"unproved\"}\n";
   return Selected;
 }
 
@@ -3571,7 +3975,7 @@ static bool runCFGV2Publication(Function &F, ScalarEvolution &SE,
     if (auto *II = dyn_cast<IntrinsicInst>(&I))
       if (II->getIntrinsicID() == Intrinsic::amdgcn_raw_ptr_buffer_load &&
           II->getType() == FixedVectorType::get(Type::getInt32Ty(F.getContext()), 4))
-        return runCFGV2ActualB1(F, UI, DT, ST, LoopBackend);
+        return runCFGV2ActualB1(F, UI, DT, PDT, ST, LoopBackend);
   for (Instruction &I : instructions(F))
     if (auto *II = dyn_cast<IntrinsicInst>(&I))
       if (II->getIntrinsicID() == Intrinsic::amdgcn_mfma_i32_32x32x8i8)
