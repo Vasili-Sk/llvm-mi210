@@ -3608,6 +3608,14 @@ bool SIInsertWaitcnts::fixGFX90ADirectLDSReadHazards() {
     const MachineOperand *Addr =
         TII.getNamedOperand(*PendingRead, AMDGPU::OpName::addr);
     assert(Addr && Addr->isReg());
+    // The repaired read must address the same LDS word as the original read.
+    // Copy the offset and the gds flag; a hard-coded zero reads the wrong slot.
+    const MachineOperand *Offset =
+        TII.getNamedOperand(*PendingRead, AMDGPU::OpName::offset);
+    const MachineOperand *Gds =
+        TII.getNamedOperand(*PendingRead, AMDGPU::OpName::gds);
+    assert(Offset && Offset->isImm() && "ds_read_b32 offset must be an immediate");
+    assert(Gds && Gds->isImm() && "ds_read_b32 gds flag must be an immediate");
     MCRegister Dst;
     for (const MachineOperand &Def : PendingRead->defs())
       if (Def.isReg() && Def.getReg()) {
@@ -3622,8 +3630,8 @@ bool SIInsertWaitcnts::fixGFX90ADirectLDSReadHazards() {
         .addReg(Addr->getReg());
     BuildMI(MBB, InsertBefore, DL, TII.get(AMDGPU::DS_READ_B32_gfx9), Scratch)
         .addReg(Scratch)
-        .addImm(0)
-        .addImm(0);
+        .addImm(Offset->getImm())
+        .addImm(Gds->getImm());
     BuildMI(MBB, InsertBefore, DL, TII.get(AMDGPU::V_MOV_B32_e32), Dst)
         .addReg(Scratch);
   };

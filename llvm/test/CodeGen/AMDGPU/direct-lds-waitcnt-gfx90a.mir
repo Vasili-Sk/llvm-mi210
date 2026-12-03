@@ -168,3 +168,25 @@ body: |
     S_WAITCNT_lds_direct
     S_ENDPGM 0
 ...
+
+# The repaired read must keep the offset of the original read. A hard-coded
+# zero offset made the duplicate read a different LDS word and the moved value
+# wrong.
+---
+name: repair_keeps_offset
+tracksRegLiveness: true
+body: |
+  ; CHECK-LABEL: name: repair_keeps_offset
+  ; CHECK: GLOBAL_LOAD_LDS_DWORDX4_SADDR
+  ; CHECK-NEXT: $vgpr3 = V_MOV_B32_e32 $vgpr1
+  ; CHECK-NEXT: S_WAITCNT .Vmcnt_0
+  ; CHECK-NEXT: $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0
+  ; CHECK-NEXT: $vgpr3 = DS_READ_B32_gfx9 $vgpr3, 4, 0
+  ; CHECK-NEXT: S_WAITCNT .Lgkmcnt_0
+  ; CHECK-NEXT: $vgpr2 = V_MOV_B32_e32 $vgpr3
+  bb.0:
+    liveins: $sgpr0_sgpr1, $vgpr0, $vgpr1
+    GLOBAL_LOAD_LDS_DWORDX4_SADDR $sgpr0_sgpr1, $vgpr0, 0, 0, 0, implicit $m0, implicit $exec :: (load (s128) from `ptr addrspace(1) poison`), (store (s128) into `ptr addrspace(3) poison`)
+    $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0, implicit $m0, implicit $exec :: (load (s32) from `ptr addrspace(3) poison` + 4)
+    S_ENDPGM 0
+...
