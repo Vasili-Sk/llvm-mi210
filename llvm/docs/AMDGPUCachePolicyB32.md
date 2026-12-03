@@ -36,7 +36,9 @@ Use a bit-preserving conversion for signed or float wrappers.
 
 The compiler predefines the function-like macro `__AMDCACHE(l1,l2)`.
 No include is needed in `gfx90a` device C, C++, or HIP code.
-The macro is absent for other architectures and HIP host compilation.
+The macro and its reserved helpers are absent for other architectures and HIP
+host compilation. They are also absent in OpenCL, assembly preprocessing,
+Objective-C, CUDA, and HLSL.
 Pass the selector tokens exactly as shown below.
 The compiler does not define bare `L1_NORMAL`, `L1_NO_REUSE`, `L2_NORMAL`, or
 `L2_STREAM` macros.
@@ -151,7 +153,13 @@ with macro-generated images. Three new lit files check macro availability,
 integer constant expressions, namespace isolation, bad selector tokens, and
 C/C++/HIP builtin calls. Two existing AMDGPU preprocessing files also pass.
 The backend is unchanged.
-The prior independent approval does not cover this naming extension.
+The first naming-extension review repeated all 22 lit files, 128 encoding checks,
+40 policy rejections, and 32 GPU launches. It also passed 12 target-ID feature
+cases, 24 invalid-selector cases, and seven host/target absence cases.
+It found macro exposure in OpenCL and assembly preprocessing.
+The language guard now excludes these modes and other unsupported dialects.
+Availability tests check that all five definitions are absent there.
+This scope fix still needs independent review.
 
 The full old strict-GlobalISel baseline still has the previously recorded unrelated
 `lds_base_0` failure in `AMDGPURegBankLegalizeHelper.cpp:2346`.

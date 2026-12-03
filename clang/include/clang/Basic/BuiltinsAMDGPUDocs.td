@@ -110,7 +110,9 @@ L1 and fetch from L2. Stores keep write combining enabled, but the combined
 line does not remain in L1. ``L2_STREAM`` requests documented L2 streaming
 policy, not bypass or an HBM guarantee. These names do not describe RMW atomic
 GLC return selection or imply SMEM SLC support. The macro is absent for other
-architectures and HIP host compilation. Numeric policies remain supported.
+architectures and HIP host compilation. It and its reserved helpers are also
+absent in OpenCL, assembly preprocessing, Objective-C, CUDA, and HLSL. Numeric
+policies remain supported.
 
 The pointer must use address space 0 or 1. Pointers to object storage passed as
 ``void *`` are also accepted. An address-space-0 pointer must point to global
