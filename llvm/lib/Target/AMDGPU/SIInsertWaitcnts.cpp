@@ -3484,8 +3484,12 @@ bool SIInsertWaitcnts::fixGFX90ADirectLDSReadHazards() {
   auto IsDirectLDSLoad = [&](const MachineInstr &MI) {
     return TII.isFLATGlobal(MI) && isNonAsyncLdsDmaWrite(MI);
   };
+  // The repair emits ds_read_b32 and ds_read2_b32 clones. Other read widths,
+  // and returning atomics, are not tracked: a returning atomic cannot be
+  // re-issued, and the assembler rejects those marked forms as well.
   auto IsDSRead = [&](const MachineInstr &MI) {
-    return TII.isDS(MI) && MI.mayLoad();
+    return MI.getOpcode() == AMDGPU::DS_READ_B32_gfx9 ||
+           MI.getOpcode() == AMDGPU::DS_READ2_B32_gfx9;
   };
   auto AddUnique = [](DirectLoadSet &Set, const MachineInstr *MI) {
     if (!is_contained(Set, MI))
@@ -3718,18 +3722,20 @@ bool SIInsertWaitcnts::fixGFX90ADirectLDSReadHazards() {
         const bool WritesLDSThroughFlat =
             TII.isFLAT(MI) && MI.mayStore() &&
             TII.mayAccessLDSThroughFlat(MI, TgSplit);
-        // M0 feeds the LDS address clamp, MODE.VSKIP can skip the repaired
+        // A MUBUF load-to-LDS writes the LDS word as well.
+        const bool WritesLDSInDMA = SIInstrInfo::mayWriteLDSThroughDMA(MI);
+        // MODE.VSKIP and GPR indexing redirect or skip the repaired
         // instructions, and a message can stop or save the wave.
         const bool ChangesMode = TII.modifiesModeRegister(MI) ||
                                  Opc == AMDGPU::S_SETVSKIP;
         const bool SendsMessage = Opc == AMDGPU::S_SENDMSG ||
                                   Opc == AMDGPU::S_SENDMSG_RTN_B32 ||
                                   Opc == AMDGPU::S_SENDMSG_RTN_B64;
-        const bool WritesM0 = MI.modifiesRegister(AMDGPU::M0, &TRI);
         const bool NeedsRepair =
             ConsumesPending || PartialOverwrite || OverwritesPendingAddr ||
             ChangesExec || DirectLDSLoad || ControlTransfer || Synchronizes ||
-            WritesLDSThroughFlat || ChangesMode || SendsMessage || WritesM0;
+            WritesLDSThroughFlat || WritesLDSInDMA || ChangesMode ||
+            SendsMessage;
 
         if (NeedsRepair) {
           InsertDummyRead(MBB, MI.getIterator(), PendingRead,

@@ -302,14 +302,14 @@ s_setreg_b32 0x1234, s2
 ds_read_b32 v22, v23
 s_sendmsg 0x0
 
-// M0 feeds the LDS address clamp of the repaired read.
+// A MUBUF load-to-LDS writes the LDS word as well.
 // ASM: ds_read_b32 v22, v23
 // ASM-NEXT: ds_read_b32 v24, v23
 // ASM-NEXT: v_mov_b32_e32 v22, v24
-// ASM-NEXT: s_mov_b32 m0, s3
+// ASM-NEXT: buffer_load_dword v18, s[8:11], 0 offen lds
 .amdgpu_gfx90a_direct_lds_read v24
 ds_read_b32 v22, v23
-s_mov_b32 m0, s3
+buffer_load_dword v18, s[8:11], 0 offen lds
 
 // End of input also closes a pending read.
 // ASM: ds_read_b32 v38, v39

@@ -6097,22 +6097,15 @@ bool AMDGPUAsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
         // address LDS.
         const bool WritesLDSThroughFlat =
             InstName.starts_with("FLAT_") && Desc.mayStore();
-        // M0 feeds the LDS address clamp, MODE.VSKIP can skip the repaired
+        // MODE.VSKIP and GPR indexing redirect or skip the repaired
         // instructions, and a message can stop or save the wave.
-        bool WritesM0 = Desc.hasImplicitDefOfPhysReg(AMDGPU::M0) ||
-                        Desc.hasImplicitDefOfPhysReg(AMDGPU::M0_gfxpre11);
-        for (unsigned I = 0, E = std::min<unsigned>(Desc.getNumDefs(),
-                                                    Inst.getNumOperands());
-             I != E && !WritesM0; ++I) {
-          if (!Inst.getOperand(I).isReg())
-            continue;
-          MCRegister Def = Inst.getOperand(I).getReg();
-          WritesM0 = getMRI()->regsOverlap(AMDGPU::M0, Def) ||
-                     getMRI()->regsOverlap(AMDGPU::M0_gfxpre11, Def);
-        }
-        const bool ChangesMode = InstName.starts_with("S_SETVSKIP") ||
-                                 InstName.starts_with("S_SETREG");
+        const bool ChangesMode =
+            InstName.starts_with("S_SETVSKIP") ||
+            InstName.starts_with("S_SETREG") ||
+            InstName.starts_with("S_SET_GPR_IDX");
         const bool SendsMessage = InstName.starts_with("S_SENDMSG");
+        // A MUBUF load-to-LDS writes the LDS word as well.
+        const bool WritesLDSInDMA = InstName.starts_with("BUFFER_LOAD_");
         if (IsDS && !ConsumesPending) {
           // One more DS operation satisfies the hardware rule on its own.
           GFX90AHasPendingDSRead = false;
@@ -6121,8 +6114,8 @@ bool AMDGPUAsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
         } else if (ConsumesPending || OverwritesPending ||
                    OverwritesPendingAddr || IsDirectLDSLoad || ChangesExec ||
                    ControlFlowChanges || Synchronizes ||
-                   WritesLDSThroughFlat || ChangesMode || SendsMessage ||
-                   WritesM0) {
+                   WritesLDSThroughFlat || WritesLDSInDMA || ChangesMode ||
+                   SendsMessage) {
           StringRef Reason = ConsumesPending ? "its result is consumed"
                              : OverwritesPending
                                  ? "its result is overwritten"
@@ -6138,8 +6131,9 @@ bool AMDGPUAsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
                              : ChangesMode
                                  ? "the mode register changes"
                              : SendsMessage ? "a message is sent"
-                             : WritesM0 ? "the LDS address clamp changes"
-                                        : "the exec mask changes";
+                             : WritesLDSInDMA
+                                 ? "a load writes LDS"
+                                 : "the exec mask changes";
           resolveGFX90ADirectLDSHazard(Out, IDLoc, Reason);
         }
       }

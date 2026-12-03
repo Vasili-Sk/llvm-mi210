@@ -739,23 +739,43 @@ body: |
     S_ENDPGM 0
 ...
 
-# M0 feeds the LDS address clamp of the repaired read.
+
+# A legacy indirect fork changes the program counter.
 ---
-name: m0_write_closes_before
+name: i_fork_closes_before
 tracksRegLiveness: true
 body: |
-  ; CHECK-LABEL: name: m0_write_closes_before
-  ; CHECK: $vgpr[[SCRATCH:[0-9]+]] = V_MOV_B32_e32 $vgpr1
+  ; CHECK-LABEL: name: i_fork_closes_before
   ; CHECK: $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0
-  ; CHECK-NEXT: $vgpr[[SCRATCH]] = DS_READ_B32_gfx9 $vgpr[[SCRATCH]], 4, 0
+  ; CHECK: $vgpr[[SCRATCH:[0-9]+]] = DS_READ_B32_gfx9 $vgpr[[SCRATCH]], 4, 0
   ; CHECK-NEXT: S_WAITCNT .Lgkmcnt_0
   ; CHECK-NEXT: $vgpr2 = V_MOV_B32_e32 $vgpr[[SCRATCH]]
-  ; CHECK-NEXT: $m0 = S_MOV_B32 0
+  ; CHECK-NEXT: S_CBRANCH_I_FORK
   bb.0:
     liveins: $sgpr0_sgpr1, $sgpr2_sgpr3, $m0, $vgpr0, $vgpr1, $vgpr4, $exec
     GLOBAL_LOAD_LDS_DWORDX4_SADDR $sgpr0_sgpr1, $vgpr0, 0, 0, 0, implicit $m0, implicit $exec :: (load (s128) from `ptr addrspace(1) poison`), (store (s128) into `ptr addrspace(3) poison`)
     $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0, implicit $exec :: (load (s32) from `ptr addrspace(3) poison` + 4)
-    $m0 = S_MOV_B32 0
-    $vgpr3 = V_ADD_U32_e32 $vgpr2, $vgpr4, implicit $exec
+    S_CBRANCH_I_FORK $sgpr2_sgpr3, 4660
+    $vgpr6 = V_ADD_U32_e32 $vgpr2, $vgpr4, implicit $exec
+    S_ENDPGM 0
+...
+
+# A legacy global fork changes the program counter.
+---
+name: g_fork_closes_before
+tracksRegLiveness: true
+body: |
+  ; CHECK-LABEL: name: g_fork_closes_before
+  ; CHECK: $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0
+  ; CHECK: $vgpr[[SCRATCH:[0-9]+]] = DS_READ_B32_gfx9 $vgpr[[SCRATCH]], 4, 0
+  ; CHECK-NEXT: S_WAITCNT .Lgkmcnt_0
+  ; CHECK-NEXT: $vgpr2 = V_MOV_B32_e32 $vgpr[[SCRATCH]]
+  ; CHECK-NEXT: S_CBRANCH_G_FORK
+  bb.0:
+    liveins: $sgpr0_sgpr1, $sgpr2_sgpr3, $sgpr4_sgpr5, $m0, $vgpr0, $vgpr1, $vgpr4, $exec
+    GLOBAL_LOAD_LDS_DWORDX4_SADDR $sgpr0_sgpr1, $vgpr0, 0, 0, 0, implicit $m0, implicit $exec :: (load (s128) from `ptr addrspace(1) poison`), (store (s128) into `ptr addrspace(3) poison`)
+    $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0, implicit $exec :: (load (s32) from `ptr addrspace(3) poison` + 4)
+    S_CBRANCH_G_FORK $sgpr2_sgpr3, $sgpr4_sgpr5
+    $vgpr6 = V_ADD_U32_e32 $vgpr2, $vgpr4, implicit $exec
     S_ENDPGM 0
 ...

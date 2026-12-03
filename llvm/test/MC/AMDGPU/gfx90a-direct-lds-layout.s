@@ -82,3 +82,18 @@ ds_read_b32 v22, v23
 .endif
 if_after:
 .byte 4
+
+// A pending read is resolved before a conditional arm change as well.
+// SYM: 0000000000000014 {{.*}} arm_after
+.section .text.arms,"ax",@progbits
+arm_start:
+.if 1
+.amdgpu_gfx90a_direct_lds_read v24
+ds_read_b32 v22, v23
+.elseif 1
+.byte 9
+.else
+.byte 8
+.endif
+arm_after:
+.byte 4
