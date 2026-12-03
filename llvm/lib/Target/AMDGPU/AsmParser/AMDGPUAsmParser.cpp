@@ -6074,23 +6074,30 @@ bool AMDGPUAsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
                                      Inst.getOperand(I).getReg())))
             ChangesExec = true;
 
+        // A machine instruction reports a tied destination use (an SDWA
+        // dst_unused:UNUSED_PRESERVE move, a fused multiply-add accumulator).
+        // The MC instruction does not. Treat every write to the pending
+        // destination as a read and repair before it.
+        const bool ControlFlowChanges =
+            Desc.isBranch() || Desc.isTerminator() || Desc.isReturn();
         if (IsDS && !ConsumesPending) {
+          // One more DS operation satisfies the hardware rule on its own.
           GFX90AHasPendingDSRead = false;
           GFX90APendingDSReadAddr = MCRegister();
           GFX90APendingDSReadDefs.clear();
-        } else if (ConsumesPending || OverwritesPendingAddr ||
-                   IsDirectLDSLoad || Desc.isBranch() || ChangesExec) {
-          resolveGFX90ADirectLDSHazard(
-              Out, IDLoc,
-              ConsumesPending ? "its result is consumed"
-              : OverwritesPendingAddr ? "its LDS address register is overwritten"
-              : IsDirectLDSLoad ? "another direct-LDS load is issued"
-              : Desc.isBranch() ? "control flow changes"
-                                : "the exec mask changes");
-        } else if (OverwritesPending) {
-          GFX90AHasPendingDSRead = false;
-          GFX90APendingDSReadAddr = MCRegister();
-          GFX90APendingDSReadDefs.clear();
+        } else if (ConsumesPending || OverwritesPending ||
+                   OverwritesPendingAddr || IsDirectLDSLoad || ChangesExec ||
+                   ControlFlowChanges) {
+          StringRef Reason = ConsumesPending ? "its result is consumed"
+                             : OverwritesPending
+                                 ? "its result is overwritten"
+                             : OverwritesPendingAddr
+                                 ? "its LDS address register is overwritten"
+                             : IsDirectLDSLoad
+                                 ? "another direct-LDS load is issued"
+                             : ControlFlowChanges ? "control flow changes"
+                                                  : "the exec mask changes";
+          resolveGFX90ADirectLDSHazard(Out, IDLoc, Reason);
         }
       }
 
@@ -7418,6 +7425,13 @@ void AMDGPUAsmParser::onEndOfFile() {
 
 bool AMDGPUAsmParser::ParseDirective(AsmToken DirectiveID) {
   StringRef IDVal = DirectiveID.getString();
+
+  // A directive can move the output location or switch the section. Resolve a
+  // pending repair before the directive runs, so the repair cannot break an
+  // explicit alignment or land in another section.
+  if (isGFX90A() && !isGFX940() && GFX90AHasPendingDSRead)
+    resolveGFX90ADirectLDSHazard(getStreamer(), DirectiveID.getLoc(),
+                                 "the output location changes");
 
   if (isHsaAbi(getSTI())) {
     if (IDVal == ".amdhsa_kernel")

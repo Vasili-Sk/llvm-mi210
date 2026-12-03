@@ -1,5 +1,8 @@
 // RUN: llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx90a -show-encoding %s | FileCheck --check-prefix=ASM %s
 // RUN: llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx90a -filetype=obj %s -o - | llvm-objdump -d --mcpu=gfx90a - | FileCheck --check-prefix=DIS %s
+// RUN: llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx90a -filetype=obj %s -o %t.o
+// RUN: llvm-readelf -s %t.o | FileCheck --check-prefix=SYM %s
+// RUN: llvm-objdump -s -j .rodata %t.o | FileCheck --check-prefix=RODATA %s
 
 // An isolated marked read is reissued into the allocated, dead scratch VGPR
 // named by the marker. The repaired code uses the reissued result. This is the
@@ -90,11 +93,14 @@ s_mov_b64 exec, -1
 ds_read_b32 v25, v26
 ds_write_b32 v25, v27
 
-// A dead result overwritten before use needs no repair.
+// A write to the pending destination repairs first. An MC instruction carries
+// no tied destination use, so the assembler cannot prove that the overwrite is
+// dead.
 
 // ASM: ds_read_b32 v22, v23
+// ASM-NEXT: ds_read_b32 v24, v23
+// ASM-NEXT: v_mov_b32_e32 v22, v24
 // ASM-NEXT: v_mov_b32_e32 v22, 0
-// ASM-NOT: ds_read_b32 v22, v23
 .amdgpu_gfx90a_direct_lds_read v24
 ds_read_b32 v22, v23
 v_mov_b32_e32 v22, 0
@@ -130,9 +136,54 @@ ds_read_b32 v30, v31
 ds_read_b32 v34, v35 offset:4
 v_add_u32_e32 v36, v34, v34
 
-// End of input also closes a pending read.
+
+// A destination-preserve move reads the old destination. The repair runs
+// before it.
+// ASM: ds_read_b32 v22, v23 offset:4
+// ASM-NEXT: ds_read_b32 v24, v23 offset:4
+// ASM-NEXT: v_mov_b32_e32 v22, v24
+// ASM-NEXT: v_mov_b32_sdwa v22, v1 dst_sel:WORD_0 dst_unused:UNUSED_PRESERVE src0_sel:WORD_0
+// ASM-NEXT: v_add_u32_e32 v25, v22, v26
+.amdgpu_gfx90a_direct_lds_read v24
+ds_read_b32 v22, v23 offset:4
+v_mov_b32_sdwa v22, v1 dst_sel:WORD_0 dst_unused:UNUSED_PRESERVE src0_sel:WORD_0
+v_add_u32_e32 v25, v22, v26
+
+// A terminator closes a pending read before it.
 // ASM: ds_read_b32 v32, v33
 // ASM-NEXT: ds_read_b32 v24, v33
 // ASM-NEXT: v_mov_b32_e32 v32, v24
+// ASM-NEXT: s_endpgm
 .amdgpu_gfx90a_direct_lds_read v24
 ds_read_b32 v32, v33
+s_endpgm
+
+// An alignment directive keeps its padding: the repair is emitted before it, so
+// the label keeps the requested address.
+// SYM: 0000000000000100 {{.*}} k_aligned
+.section .text.align,"ax",@progbits
+.amdgpu_gfx90a_direct_lds_read v24
+ds_read_b32 v32, v33
+s_endpgm
+.p2align 8
+k_aligned:
+s_endpgm
+
+// A section switch receives no instructions: the repair stays in the section
+// that holds the marked read, and the data symbol keeps offset zero.
+// RODATA: Contents of section .rodata:
+// RODATA-NEXT: 0000 44332211
+// SYM: 0000000000000000 {{.*}} data0
+.section .text.sect,"ax",@progbits
+.amdgpu_gfx90a_direct_lds_read v24
+ds_read_b32 v32, v33
+.section .rodata,"a",@progbits
+data0:
+.long 0x11223344
+
+// End of input also closes a pending read.
+// ASM: ds_read_b32 v38, v39
+// ASM-NEXT: ds_read_b32 v24, v39
+// ASM-NEXT: v_mov_b32_e32 v38, v24
+.amdgpu_gfx90a_direct_lds_read v24
+ds_read_b32 v38, v39
