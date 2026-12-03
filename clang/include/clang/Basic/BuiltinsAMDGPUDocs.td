@@ -826,6 +826,10 @@ does not take a record index.
 
 Each builtin requires the target feature listed in its description, and is only
 available when that feature is enabled for the target.
+On GFX90a, explicit auxiliary GLC is rejected for these RMW operations.
+The compiler selects the GLC return bit from result use. SLC and the existing
+experimental SCC encoding remain available. SCC has no stable cache-effect
+contract. Compiler volatility and buffer swizzle remain separate controls.
 }];
 }
 
@@ -893,6 +897,11 @@ Loads data from a buffer using an SGPR buffer descriptor.
     swz, bit 4 = scc (GFX90a).
   - GFX942: bit 0 = sc0, bit 1 = nt, bit 3 = swz, bit 4 = sc1.
   - GFX12+: bits [0-2] = th, bits [3-4] = scope, bit 6 = swz.
+
+  On GFX90a, only values 0 and 1 (GLC) are supported. This applies even
+  when a divergent offset selects VMEM. SLC, SCC, SWZ, DLC, and the compiler
+  volatile bit are rejected. Data must remain immutable during the kernel.
+  For 32-bit results, use a four-byte-aligned base and byte offset.
 
   The volatile bit is not permitted for this intrinsic.
 }];

@@ -1,5 +1,10 @@
 # gfx90a global cache b32 builtins
 
+Current existing-family validation is recorded in
+[AMDGPUCachePolicyValidation.md](AMDGPUCachePolicyValidation.md).
+It replaces the old silent-drop expectations below.
+The old release results below remain historical evidence.
+
 ## Public interface
 
 ```c

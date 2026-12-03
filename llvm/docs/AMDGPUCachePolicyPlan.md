@@ -1,5 +1,10 @@
 # MI210 cache-policy control from C and HIP
 
+Current existing-family validation is recorded in
+[AMDGPUCachePolicyValidation.md](AMDGPUCachePolicyValidation.md).
+It replaces the old silent-drop expectations below.
+The old release results below remain historical evidence.
+
 ## 1. Scope and decision
 
 This is the approved implementation plan. The fixed b32 interface is now implemented.

@@ -31,6 +31,7 @@
 #include "llvm/TargetParser/AMDGPUTargetParser.h"
 #include "llvm/TargetParser/AtomicScope.h"
 #include <cstdint>
+#include <string>
 #include <utility>
 
 namespace clang {
@@ -104,6 +105,62 @@ static bool checkGlobalCacheB32Builtin(Sema &S, const TargetInfo &TI,
   return false;
 }
 
+// Existing buffer and image builtins carry their policy in the final argument.
+// Keep source diagnostics separate from the shared target-lowering check.
+static bool checkGFX90ACachePolicy(Sema &S, unsigned BuiltinID,
+                                  CallExpr *TheCall) {
+  std::string BuiltinName = S.Context.BuiltinInfo.getName(BuiltinID);
+  StringRef Name = BuiltinName;
+  Name.consume_front("__builtin_amdgcn_");
+  constexpr uint32_t GLC = 1, SLC = 2, SWZ = 8, SCC = 16,
+                     Volatile = uint32_t(1) << 31;
+  uint32_t Allowed;
+  if (Name.starts_with("s_buffer_load_"))
+    Allowed = GLC;
+  else if (Name.starts_with("raw_buffer_") ||
+           Name.starts_with("struct_buffer_") ||
+           Name.starts_with("raw_ptr_buffer_") ||
+           Name.starts_with("struct_ptr_buffer_")) {
+    Allowed = GLC | SLC | SWZ | SCC | Volatile;
+    if (Name.contains("_buffer_atomic_"))
+      Allowed &= ~GLC;
+  } else if (Name == "load_to_lds" || Name == "load_async_to_lds") {
+    Allowed = GLC | SLC | SCC | Volatile;
+    // Check the actual call operand. Do not look through an address-space cast.
+    QualType Ty = TheCall->getArg(0)->getType();
+    if (Ty->isPointerType()) {
+      unsigned AS = S.Context.getTargetAddressSpace(
+          Ty->getPointeeType().getAddressSpace());
+      if (AS == 9) {
+        S.Diag(TheCall->getExprLoc(), diag::err_amdgcn_load_to_lds_as9);
+        return true;
+      }
+      if (AS == 7)
+        Allowed |= SWZ;
+    }
+  } else if ((Name.starts_with("image_") &&
+              !Name.starts_with("image_bvh_")) ||
+             Name == "global_load_lds" || Name == "global_load_lds_base" ||
+             Name == "global_load_async_lds")
+    Allowed = GLC | SLC | SCC | Volatile;
+  else
+    return false;
+
+  Expr *Policy = TheCall->getArg(TheCall->getNumArgs() - 1);
+  if (Policy->isInstantiationDependent())
+    return false;
+  llvm::APSInt Value;
+  if (S.VerifyIntegerConstantExpression(Policy, &Value).isInvalid())
+    return true;
+  // int policy parameters may contain the signed compiler-volatility bit.
+  uint64_t Bits = Value.extOrTrunc(32).getZExtValue();
+  if (Bits & ~uint64_t(Allowed)) {
+    S.Diag(Policy->getExprLoc(), diag::err_amdgcn_cache_policy) << Name;
+    return true;
+  }
+  return false;
+}
+
 bool SemaAMDGPU::CheckAMDGCNBuiltinFunctionCall(const TargetInfo &TI,
                                                 unsigned BuiltinID,
                                                 CallExpr *TheCall) {
@@ -111,6 +168,12 @@ bool SemaAMDGPU::CheckAMDGCNBuiltinFunctionCall(const TargetInfo &TI,
   if (BuiltinID == AMDGPU::BI__builtin_amdgcn_global_load_cache_b32 ||
       BuiltinID == AMDGPU::BI__builtin_amdgcn_global_store_cache_b32)
     return checkGlobalCacheB32Builtin(SemaRef, TI, BuiltinID, TheCall);
+
+  bool IsGFX90A = TI.getTargetOpts().CPU == "gfx90a" ||
+                  (TI.getTargetOpts().CPU.empty() &&
+                   TI.getTriple().getSubArch() == llvm::Triple::AMDGPUSubArch90A);
+  if (IsGFX90A && checkGFX90ACachePolicy(SemaRef, BuiltinID, TheCall))
+    return true;
 
   const auto *FD = SemaRef.getCurFunctionDecl(/*AllowLambda=*/true);
   assert(FD && "AMDGPU builtins should not be used outside of a function");

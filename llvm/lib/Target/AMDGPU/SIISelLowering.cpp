@@ -1495,10 +1495,66 @@ static unsigned parseSyncscopeMDArg(const CallBase &CI, unsigned ArgIdx) {
   return CI.getContext().getOrInsertSyncScopeID(Scope);
 }
 
+// Check before either selector strips auxiliary bits. The pre-GFX12 CPol mask
+// describes an operand layout, not the fields supported by a gfx90a opcode.
+static void validateGFX90ACachePolicy(const CallBase &CI, unsigned IntrID) {
+  using namespace AMDGPU::CPol;
+  uint32_t Allowed;
+  switch (IntrID) {
+  case Intrinsic::amdgcn_s_buffer_load:
+  case Intrinsic::amdgcn_ptr_s_buffer_load:
+    // Promise only the SMEM contract, even for a divergent VMEM fallback.
+    Allowed = GLC;
+    break;
+  case Intrinsic::amdgcn_load_to_lds:
+  case Intrinsic::amdgcn_load_async_to_lds: {
+    Allowed = GLC | SLC | SCC | VOLATILE;
+    unsigned AS = CI.getArgOperand(0)->getType()->getPointerAddressSpace();
+    if (AS == AMDGPUAS::BUFFER_FAT_POINTER)
+      Allowed |= SWZ_pregfx12;
+    break;
+  }
+  case Intrinsic::amdgcn_global_load_lds:
+  case Intrinsic::amdgcn_global_load_async_lds:
+  case Intrinsic::amdgcn_global_load_lds_base:
+    Allowed = GLC | SLC | SCC | VOLATILE;
+    break;
+  default: {
+    const auto *Rsrc = AMDGPU::lookupRsrcIntrinsic(IntrID);
+    // Prefetch's final operand is a length, not a policy.
+    if (!Rsrc || IntrID == Intrinsic::amdgcn_s_buffer_prefetch_data)
+      return;
+    Allowed = GLC | SLC | SCC | VOLATILE;
+    if (!Rsrc->IsImage)
+      Allowed |= SWZ_pregfx12;
+    else if (Intrinsic::getFnAttributes(CI.getContext(),
+                                       static_cast<Intrinsic::ID>(IntrID))
+                 .getMemoryEffects()
+                 .doesNotAccessMemory())
+      Allowed &= ~VOLATILE;
+    StringRef Name = Intrinsic::getBaseName(static_cast<Intrinsic::ID>(IntrID));
+    // RMW GLC belongs to return selection, not to the caller's cache policy.
+    // Atomic buffer loads are data transfers, not RMW operations.
+    if (Name.contains(".buffer.atomic.") ||
+        Name.starts_with("llvm.amdgcn.image.atomic."))
+      Allowed &= ~GLC;
+    break;
+  }
+  }
+  const auto *Policy = dyn_cast<ConstantInt>(CI.getArgOperand(CI.arg_size() - 1));
+  if (!Policy || (Policy->getZExtValue() & ~uint64_t(Allowed)))
+    report_fatal_error(Twine("gfx90a cache policy has unsupported bits for ") +
+                           CI.getCalledFunction()->getName(),
+                       /*gen_crash_diag=*/false);
+}
+
 void SITargetLowering::getTgtMemIntrinsic(SmallVectorImpl<IntrinsicInfo> &Infos,
                                           const CallBase &CI,
                                           MachineFunction &MF,
                                           unsigned IntrID) const {
+  if (MF.getSubtarget<GCNSubtarget>().getCPU() == "gfx90a")
+    validateGFX90ACachePolicy(CI, IntrID);
+
   MachineMemOperand::Flags Flags = MachineMemOperand::MONone;
   if (CI.hasMetadata(LLVMContext::MD_invariant_load))
     Flags |= MachineMemOperand::MOInvariant;

@@ -14341,6 +14341,8 @@ def note_amdgpu_named_barrier_reason_inherited : Note<
 // AMDGCN builtins diagnostics
 def err_amdgcn_load_lds_size_invalid_value : Error<"invalid size value">;
 def note_amdgcn_load_lds_size_valid_value : Note<"size must be %select{1, 2, or 4|1, 2, 4, 12 or 16|1, 2, 4, 8, 12 or 16|4, 8, 12, or 16}0">;
+def err_amdgcn_load_to_lds_as9 : Error<"gfx90a load to LDS does not support address space 9">;
+def err_amdgcn_cache_policy : Error<"gfx90a cache policy has unsupported bits for %0">;
 def err_amdgcn_global_cache : Error<"global cache b32 builtin %0">;
 def err_amdgcn_global_load_lds_base_target : Error<"explicit global-to-LDS base contract requires gfx90a">;
 def err_invalid_sync_scope

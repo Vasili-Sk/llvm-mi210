@@ -1523,6 +1523,10 @@ def int_amdgcn_make_buffer_rsrc : PureIntrinsic <
 
 defset list<AMDGPURsrcIntrinsic> AMDGPUBufferIntrinsics = {
 
+// On gfx90a, both scalar-buffer forms support only aux=0 or aux=1 (GLC).
+// This SMEM contract also applies when divergent offsets select VMEM.
+// SLC, SCC, DLC, SWZ, and compiler VOLATILE requests are rejected.
+//
 // Legacy form of the ptr.s.buffer.load intrinsic (will be deprecated) that uses a
 // <4 x i32> vector to hold the intrinsic instead of a pointer. While it is marked
 // as not accessing memory (to enable something equivalent to invariant load

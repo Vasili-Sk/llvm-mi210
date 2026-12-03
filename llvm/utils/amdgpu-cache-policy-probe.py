@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the released gfx90a cache-policy interfaces. Do not run GPU code."""
+"""Check existing gfx90a cache-policy interfaces and fixed invalid requests. Do not run GPU code."""
 import argparse
 from pathlib import Path
 import re
@@ -12,7 +12,6 @@ typedef u32 __attribute__((address_space(3))) *local_u32;
 #define TEST(P) \
 u32 raw_load_##P(__amdgpu_buffer_rsrc_t r) { return __builtin_amdgcn_raw_buffer_load_b32(r, 4*__builtin_amdgcn_workitem_id_x(), 0, P); } \
 void raw_store_##P(__amdgpu_buffer_rsrc_t r, u32 v) { __builtin_amdgcn_raw_buffer_store_b32(v, r, 4*__builtin_amdgcn_workitem_id_x(), 0, P); } \
-u32 scalar_load_##P(__amdgpu_buffer_rsrc_t r) { return __builtin_amdgcn_s_buffer_load_i32(r, 0, P); } \
 void lds_load_##P(global_u32 p, local_u32 q) { __builtin_amdgcn_global_load_lds(p + __builtin_amdgcn_workitem_id_x(), q, 4, 0, P); } \
 void lds_base_##P(global_u32 p, local_u32 q) { __builtin_amdgcn_global_load_lds_base(p, 4*__builtin_amdgcn_workitem_id_x(), q, 4, P); }
 TEST(0)
@@ -39,7 +38,8 @@ IMAGE(1)
 IMAGE(2)
 IMAGE(3)
 IMAGE(16)
-u32 raw_load_dlc(__amdgpu_buffer_rsrc_t r) { return __builtin_amdgcn_raw_buffer_load_b32(r, 4*__builtin_amdgcn_workitem_id_x(), 0, 4); }
+u32 scalar_load_0(__amdgpu_buffer_rsrc_t r) { return __builtin_amdgcn_s_buffer_load_i32(r, 0, 0); }
+u32 scalar_load_1(__amdgpu_buffer_rsrc_t r) { return __builtin_amdgcn_s_buffer_load_i32(r, 0, 1); }
 typedef const u32 __attribute__((address_space(1))) *const_global_u32;
 __attribute__((amdgpu_kernel)) void nt_uniform(const_global_u32 p, global_u32 q) {
   q[__builtin_amdgcn_workitem_id_x()] = __builtin_nontemporal_load(p);
@@ -111,9 +111,8 @@ def main():
         check(f"raw_store_{policy}", "buffer_store_dword", policy, buffer_bits)
         check(f"lds_load_{policy}", "global_load_dword", policy, global_bits)
         check(f"lds_base_{policy}", "global_load_dword", policy, global_bits)
-        # This records an existing defect. It is not the proposed API contract.
-        check(f"scalar_load_{policy}", "s_buffer_load_dword", policy & 1,
-              [(1, 16)])
+    for policy in (0, 1):
+        check(f"scalar_load_{policy}", "s_buffer_load_dword", policy, [(1, 16)])
     for name, opcode, policy in (
         ("plain_load", "global_load_dword", 0),
         ("plain_store", "global_store_dword", 0),
@@ -129,11 +128,20 @@ def main():
         image_bits = [(1, 13), (2, 25), (16, 7)]
         check(f"image_load_{policy}", "image_load", policy, image_bits)
         check(f"image_store_{policy}", "image_store", policy, image_bits)
-    check("raw_load_dlc", "buffer_load_dword", 0, buffer_bits)
     check("nt_uniform", "s_load_dword", 0, [(1, 16)])
     print(f"PASS: {checks} encoded-instruction checks. No GPU execution.")
-    print("KNOWN DEFECT: SMEM SLC/SCC arguments do not reach the encoding.")
-    print("KNOWN DEFECT: Unsupported raw-buffer DLC is silently dropped.")
+    rejects = 0
+    for builtin, policies in (("raw_buffer_load_b32", (4,)),
+                              ("s_buffer_load_i32", (2, 16))):
+        for policy in policies:
+            bad = scratch / "invalid.c"
+            callargs = f"r, 0, {policy}" if builtin.startswith("s_") else f"r, 0, 0, {policy}"
+            bad.write_text(f"int bad(__amdgpu_buffer_rsrc_t r) {{ return __builtin_amdgcn_{builtin}({callargs}); }}")
+            result = subprocess.run([*base, "-fsyntax-only", str(bad)],
+                                    text=True, capture_output=True, timeout=120)
+            assert result.returncode and "gfx90a cache policy has unsupported bits" in result.stderr, result.stderr
+            rejects += 1
+    print(f"PASS: {rejects} negative source checks replace the old silent-drop defects.")
     print("BASELINE LIMIT: Uniform non-temporal loads can select SMEM without GLC/SLC.")
     print("EXPERIMENTAL: SCC checks establish encoding, not hardware cache behavior.")
 

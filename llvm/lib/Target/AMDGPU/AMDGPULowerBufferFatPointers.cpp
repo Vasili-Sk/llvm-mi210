@@ -2794,6 +2794,18 @@ bool AMDGPULowerBufferFatPointers::run(Module &M, const TargetMachine &TM,
   LegalizeBufferContentTypesVisitor BufferContentsTypeRewrite(
       DL, M.getContext(), &TM);
   for (Function &F : M.functions()) {
+    // Reject this unimplemented route before SelectionDAG builds AS9 pointer
+    // arithmetic. A policy check at memory-intrinsic lowering is too late.
+    if (!F.isDeclaration() && TM.getSubtarget<GCNSubtarget>(F).getCPU() == "gfx90a")
+      for (Instruction &I : instructions(F))
+        if (auto *II = dyn_cast<IntrinsicInst>(&I))
+          if ((II->getIntrinsicID() == Intrinsic::amdgcn_load_to_lds ||
+               II->getIntrinsicID() == Intrinsic::amdgcn_load_async_to_lds) &&
+              II->getArgOperand(0)->getType()->getPointerAddressSpace() ==
+                  AMDGPUAS::BUFFER_STRIDED_POINTER)
+            report_fatal_error(
+                "gfx90a load to LDS does not support address space 9",
+                /*gen_crash_diag=*/false);
     bool InterfaceChange = hasFatPointerInterface(F, &StructTM);
     bool BodyChanges = containsBufferFatPointers(F, &StructTM);
     const TargetTransformInfo *TTI = GetTTI(F);
