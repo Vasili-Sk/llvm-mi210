@@ -6086,11 +6086,12 @@ bool AMDGPUAsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
             ChangesExec = true;
 
         // An SDWA dst_unused:UNUSED_PRESERVE move reads the old destination
-        // and the MC instruction carries no operand for that use. Treat every
-        // write to the pending destination as a read and repair before it.
+        // and the MC instruction carries no operand for that use, so treat
+        // every write to a pending destination as a consuming read.
+        //
+        // This classifier only runs for the manual modes, which keep a pending
+        // read across instructions. Each event below ends that analysis.
         const StringRef InstName = MII.getName(Inst.getOpcode());
-        // Every event below can move the repaired read away from the state of
-        // the original read.
         const bool ControlFlowChanges =
             Desc.isBranch() || Desc.isTerminator() || Desc.isReturn() ||
             Desc.isCall() || Desc.isTrap() || InstName.starts_with("S_RFE_") ||

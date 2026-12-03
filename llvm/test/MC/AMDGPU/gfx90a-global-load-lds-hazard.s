@@ -63,7 +63,7 @@ ds_read_b32 v12, v14
 ds_read_b32 v13, v15
 v_add_u32_e32 v16, v13, v17
 
-// A branch closes a pending marked read before control flow changes.
+// Automatic mode repaired the read in place before the branch.
 
 // ASM: ds_read_b32 v18, v19
 // ASM-NEXT: ds_read_b32 v24, v19
@@ -74,7 +74,7 @@ ds_read_b32 v18, v19
 s_branch .Lafter_branch
 .Lafter_branch:
 
-// An exec-mask change closes a pending marked read first.
+// The repair is complete before the exec-mask change.
 
 // ASM: ds_read_b32 v20, v21
 // ASM-NEXT: ds_read_b32 v24, v21
@@ -105,7 +105,7 @@ ds_write_b32 v25, v27
 ds_read_b32 v22, v23
 v_mov_b32_e32 v22, 0
 
-// Overwriting the saved LDS address closes the read first.
+// The repair is complete before the address register is rewritten.
 // ASM: ds_read_b32 v28, v29
 // ASM-NEXT: ds_read_b32 v24, v29
 // ASM-NEXT: v_mov_b32_e32 v28, v24
@@ -114,7 +114,7 @@ v_mov_b32_e32 v22, 0
 ds_read_b32 v28, v29
 v_mov_b32_e32 v29, 0
 
-// A label closes a pending read before it creates a control-flow boundary.
+// The repair is complete before the label.
 // ASM: ds_read_b32 v30, v31
 // ASM-NEXT: ds_read_b32 v24, v31
 // ASM-NEXT: v_mov_b32_e32 v30, v24
@@ -149,7 +149,7 @@ ds_read_b32 v22, v23 offset:4
 v_mov_b32_sdwa v22, v1 dst_sel:WORD_0 dst_unused:UNUSED_PRESERVE src0_sel:WORD_0
 v_add_u32_e32 v25, v22, v26
 
-// A terminator closes a pending read before it.
+// The repair is complete before the terminator.
 // ASM: ds_read_b32 v32, v33
 // ASM-NEXT: ds_read_b32 v24, v33
 // ASM-NEXT: v_mov_b32_e32 v32, v24
@@ -159,7 +159,7 @@ ds_read_b32 v32, v33
 s_endpgm
 
 
-// A call closes a pending read first: the callee can consume the result and
+// The repair is complete before the call: a callee can consume the value and
 // rewrite the address.
 // ASM: ds_read_b32 v22, v23
 // ASM-NEXT: ds_read_b32 v24, v23
@@ -179,7 +179,7 @@ s_swappc_b64 s[0:1], s[2:3]
 ds_read_b32 v22, v23
 s_rfe_b64 s[0:1]
 
-// A trap closes a pending read first.
+// The repair is complete before the trap.
 // ASM: ds_read_b32 v22, v23
 // ASM-NEXT: ds_read_b32 v24, v23
 // ASM-NEXT: v_mov_b32_e32 v22, v24
@@ -314,7 +314,7 @@ s_sendmsg 0x0
 ds_read_b32 v22, v23
 buffer_load_dword v18, s[8:11], 0 offen lds
 
-// End of input also closes a pending read.
+// End of input needs no extra repair.
 // ASM: ds_read_b32 v38, v39
 // ASM-NEXT: ds_read_b32 v24, v39
 // ASM-NEXT: v_mov_b32_e32 v38, v24

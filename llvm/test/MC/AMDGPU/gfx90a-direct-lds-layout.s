@@ -83,7 +83,7 @@ ds_read_b32 v22, v23
 if_after:
 .byte 4
 
-// A pending read is resolved before a conditional arm change as well.
+// The repair is complete before a conditional arm change as well.
 // SYM: 0000000000000014 {{.*}} arm_after
 .section .text.arms,"ax",@progbits
 arm_start:
