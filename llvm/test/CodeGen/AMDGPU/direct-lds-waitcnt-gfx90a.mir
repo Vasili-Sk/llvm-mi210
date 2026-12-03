@@ -779,3 +779,23 @@ body: |
     $vgpr6 = V_ADD_U32_e32 $vgpr2, $vgpr4, implicit $exec
     S_ENDPGM 0
 ...
+
+# A 64-bit read is re-issued into an aligned scratch pair and the result moves
+# into the real destinations.
+---
+name: read_b64_closes_before
+tracksRegLiveness: true
+body: |
+  ; CHECK-LABEL: name: read_b64_closes_before
+  ; CHECK: $vgpr[[ASCRATCH:[0-9]+]] = V_MOV_B32_e32 $vgpr1
+  ; CHECK: $vgpr2_vgpr3 = DS_READ_B64_gfx9 $vgpr1, 4, 0
+  ; CHECK: $vgpr[[DUP:[0-9]+]]_vgpr{{[0-9]+}} = DS_READ_B64_gfx9 $vgpr[[ASCRATCH]], 4, 0
+  ; CHECK: $vgpr2 = V_MOV_B32_e32 $vgpr[[DUP]]
+  ; CHECK: $vgpr3 = V_MOV_B32_e32
+  bb.0:
+    liveins: $sgpr0_sgpr1, $vgpr0, $vgpr1, $vgpr4, $exec
+    GLOBAL_LOAD_LDS_DWORDX4_SADDR $sgpr0_sgpr1, $vgpr0, 0, 0, 0, implicit $m0, implicit $exec :: (load (s128) from `ptr addrspace(1) poison`), (store (s128) into `ptr addrspace(3) poison`)
+    $vgpr2_vgpr3 = DS_READ_B64_gfx9 $vgpr1, 4, 0, implicit $exec :: (load (s64) from `ptr addrspace(3) poison` + 4)
+    $vgpr6 = V_ADD_U32_e32 $vgpr2, $vgpr4, implicit $exec
+    S_ENDPGM 0
+...

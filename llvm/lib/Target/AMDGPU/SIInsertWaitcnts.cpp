@@ -3481,15 +3481,13 @@ bool SIInsertWaitcnts::fixGFX90ADirectLDSReadHazards() {
     return false;
 
   using DirectLoadSet = SmallVector<const MachineInstr *, 4>;
+  // Every non-async load that writes LDS starts the hazard: the dword form and
+  // the wide dwordx2/x3/x4 forms are all flat direct loads.
   auto IsDirectLDSLoad = [&](const MachineInstr &MI) {
-    return TII.isFLATGlobal(MI) && isNonAsyncLdsDmaWrite(MI);
+    return isNonAsyncLdsDmaWrite(MI);
   };
-  // The repair emits ds_read_b32 and ds_read2_b32 clones. Other read widths,
-  // and returning atomics, are not tracked: a returning atomic cannot be
-  // re-issued, and the assembler rejects those marked forms as well.
   auto IsDSRead = [&](const MachineInstr &MI) {
-    return MI.getOpcode() == AMDGPU::DS_READ_B32_gfx9 ||
-           MI.getOpcode() == AMDGPU::DS_READ2_B32_gfx9;
+    return TII.isDS(MI) && MI.mayLoad();
   };
   auto AddUnique = [](DirectLoadSet &Set, const MachineInstr *MI) {
     if (!is_contained(Set, MI))
@@ -3510,22 +3508,25 @@ bool SIInsertWaitcnts::fixGFX90ADirectLDSReadHazards() {
         return false;
     return true;
   };
+  // The LDS store operand of a direct load describes the whole LDS, not one
+  // slot, and its size grows with the load width. AliasAnalysis therefore
+  // answers NoAlias for the wide forms. Any local read can hit the slot that the
+  // direct load wrote, so a local read always aliases.
   auto MayAliasDirectLDS = [&](MachineInstr &Read,
                                const MachineInstr &Load) {
-    for (const MachineMemOperand *ReadMem : Read.memoperands()) {
-      if (!ReadMem->isLoad() ||
-          ReadMem->getAddrSpace() != AMDGPUAS::LOCAL_ADDRESS)
-        continue;
-      for (const MachineMemOperand *LoadMem : Load.memoperands()) {
-        if (!LoadMem->isStore() ||
-            LoadMem->getAddrSpace() != AMDGPUAS::LOCAL_ADDRESS)
-          continue;
-        if (ReadMem->getValue() &&
-            ReadMem->getValue() == LoadMem->getValue())
-          return true;
-      }
-    }
-    return Read.mayAlias(AA, Load, true);
+    bool ReadIsLocal = Read.memoperands_empty();
+    for (const MachineMemOperand *ReadMem : Read.memoperands())
+      if (ReadMem->isLoad() &&
+          ReadMem->getAddrSpace() == AMDGPUAS::LOCAL_ADDRESS)
+        ReadIsLocal = true;
+    if (!ReadIsLocal)
+      return false;
+    for (const MachineMemOperand *LoadMem : Load.memoperands())
+      if (LoadMem->isStore() &&
+          LoadMem->getAddrSpace() == AMDGPUAS::LOCAL_ADDRESS)
+        return true;
+    // No usable store operand: treat the direct load as writing all of LDS.
+    return Load.memoperands_empty();
   };
   auto GetAliasingLoads = [&](MachineInstr &Read,
                               const DirectLoadSet &Active) {
@@ -3602,10 +3603,6 @@ bool SIInsertWaitcnts::fixGFX90ADirectLDSReadHazards() {
                              MachineBasicBlock::iterator InsertBefore,
                              MachineInstr *PendingRead, const DebugLoc &DL) {
     const unsigned Opc = PendingRead->getOpcode();
-    if (Opc != AMDGPU::DS_READ_B32_gfx9 && Opc != AMDGPU::DS_READ2_B32_gfx9)
-      report_fatal_error("automatic gfx90a direct-LDS hazard repair is "
-                         "currently supported only for ds_read_b32 and "
-                         "ds_read2_b32");
 
     const MachineOperand *Addr =
         TII.getNamedOperand(*PendingRead, AMDGPU::OpName::addr);
@@ -3626,6 +3623,79 @@ bool SIInsertWaitcnts::fixGFX90ADirectLDSReadHazards() {
       assert(AddrIdx >= 0);
       Duplicate->getOperand(AddrIdx).setReg(Scratch);
       MBB.insert(InsertBefore, Duplicate);
+      return;
+    }
+
+    if (Opc != AMDGPU::DS_READ_B32_gfx9) {
+      // Any other read is re-issued as a clone that keeps every offset, the gds
+      // flag, the memory references and the tied operands. The clone reads into
+      // a scratch range and the result moves into the real destinations, so the
+      // two reads stay distinct.
+      if (PendingRead->mayStore())
+        report_fatal_error("gfx90a direct-LDS hazard repair cannot re-issue a "
+                           "returning DS atomic");
+      int DstIdx = AMDGPU::getNamedOperandIdx(Opc, AMDGPU::OpName::vdst);
+      if (DstIdx < 0)
+        report_fatal_error("gfx90a direct-LDS hazard repair requires a named "
+                           "DS read destination");
+      MCRegister DstReg = PendingRead->getOperand(DstIdx).getReg().asMCReg();
+      unsigned Parts = TRI.getRegSizeInBits(DstReg, MF.getRegInfo()) / 32;
+      const TargetRegisterClass *ScratchRC =
+          Parts == 1   ? &AMDGPU::VGPR_32RegClass
+          : Parts == 2 ? &AMDGPU::VReg_64RegClass
+          : Parts == 4 ? &AMDGPU::VReg_128RegClass
+          : Parts == 8 ? &AMDGPU::VReg_256RegClass
+                       : nullptr;
+      // The encoder needs an aligned VGPR range, and findUnusedRegister does
+      // not guarantee one, so search for a free range with a matching base.
+      MCRegister ScratchDst;
+      MachineRegisterInfo &MRI = MF.getRegInfo();
+      auto RangeIsFree = [&](MCRegister Tuple) {
+        for (MCSubRegIterator I(Tuple, &TRI); I.isValid(); ++I)
+          if (TRI.getRegSizeInBits(*I, MRI) == 32 &&
+              (MRI.isPhysRegUsed(*I) || *I == Scratch))
+            return false;
+        return true;
+      };
+      for (MCRegister Base : AMDGPU::VGPR_32RegClass) {
+        if (TRI.getRegSizeInBits(Base, MRI) != 32 || Base % Parts != 0)
+          continue;
+        MCRegister Candidate =
+            Parts == 1
+                ? Base
+                : TRI.getMatchingSuperReg(Base, AMDGPU::sub0, ScratchRC);
+        if (Candidate && RangeIsFree(Candidate)) {
+          ScratchDst = Candidate;
+          break;
+        }
+      }
+      if (!ScratchDst)
+        report_fatal_error("gfx90a direct-LDS hazard repair requires one free "
+                           "aligned VGPR range");
+
+      MachineInstr *Duplicate = MF.CloneMachineInstr(PendingRead);
+      Duplicate->setDebugLoc(DL);
+      Duplicate->getOperand(DstIdx).setReg(ScratchDst);
+      int AddrIdx = AMDGPU::getNamedOperandIdx(Opc, AMDGPU::OpName::addr);
+      assert(AddrIdx >= 0 && "a DS read must take its address as an operand");
+      Duplicate->getOperand(AddrIdx).setReg(Scratch);
+      MBB.insert(InsertBefore, Duplicate);
+
+      SmallVector<MCRegister, 8> DstParts;
+      SmallVector<MCRegister, 8> ScratchParts;
+      for (MCSubRegIterator I(DstReg, &TRI); I.isValid(); ++I)
+        if (Parts == 1 || TRI.getRegSizeInBits(*I, MF.getRegInfo()) == 32)
+          DstParts.push_back(*I);
+      for (MCSubRegIterator I(ScratchDst, &TRI); I.isValid(); ++I)
+        if (Parts == 1 || TRI.getRegSizeInBits(*I, MF.getRegInfo()) == 32)
+          ScratchParts.push_back(*I);
+      if (DstParts.size() != Parts || ScratchParts.size() != Parts)
+        report_fatal_error("gfx90a direct-LDS hazard repair cannot split the "
+                           "DS read destination");
+      for (unsigned Part = 0; Part != Parts; ++Part)
+        BuildMI(MBB, InsertBefore, DL, TII.get(AMDGPU::V_MOV_B32_e32),
+                DstParts[Part])
+            .addReg(ScratchParts[Part]);
       return;
     }
 

@@ -70,3 +70,39 @@ define amdgpu_kernel void @inline_asm_after_read(ptr addrspace(1) %src, ptr addr
   store i32 %v, ptr addrspace(1) %o
   ret void
 }
+
+; A 64-bit read of the written slot is re-issued as well.
+; CHECK-LABEL: read_b64_after_load:
+; CHECK: global_load_dwordx4 v[[ADDR:[0-9]+]], s[{{[0-9]+:[0-9]+}}] lds
+; CHECK: v_mov_b32_e32 v[[ASCRATCH:[0-9]+]], v[[ADDR]]
+; CHECK: ds_read_b64 {{v\[[0-9]+:[0-9]+\]}}, v[[ADDR]] offset:8
+; CHECK: ds_read_b64 {{v\[[0-9]+:[0-9]+\]}}, v[[ASCRATCH]] offset:8
+define amdgpu_kernel void @read_b64_after_load(ptr addrspace(1) %src, ptr addrspace(1) %out) {
+  %i = call i32 @llvm.amdgcn.workitem.id.x()
+  %g = getelementptr i32, ptr addrspace(1) %src, i32 %i
+  %l = getelementptr i32, ptr addrspace(3) @lds, i32 %i
+  call void @llvm.amdgcn.global.load.lds(ptr addrspace(1) %g, ptr addrspace(3) %l, i32 16, i32 0, i32 0)
+  %q = getelementptr i64, ptr addrspace(3) %l, i32 1
+  %v = load volatile i64, ptr addrspace(3) %q, align 8
+  %o = getelementptr i64, ptr addrspace(1) %out, i32 %i
+  store i64 %v, ptr addrspace(1) %o
+  ret void
+}
+
+; A wide direct load also starts the hazard.
+; CHECK-LABEL: wide_load_after_load:
+; CHECK: global_load_dwordx4 v[[ADDR2:[0-9]+]], s[{{[0-9]+:[0-9]+}}] lds
+; CHECK: v_mov_b32_e32 v[[ASCRATCH2:[0-9]+]], v[[ADDR2]]
+; CHECK: ds_read_b32 v{{[0-9]+}}, v[[ADDR2]] offset:4
+; CHECK: ds_read_b32 v{{[0-9]+}}, v[[ASCRATCH2]] offset:4
+define amdgpu_kernel void @wide_load_after_load(ptr addrspace(1) %src, ptr addrspace(1) %out) {
+  %i = call i32 @llvm.amdgcn.workitem.id.x()
+  %g = getelementptr i32, ptr addrspace(1) %src, i32 %i
+  %l = getelementptr i32, ptr addrspace(3) @lds, i32 %i
+  call void @llvm.amdgcn.global.load.lds(ptr addrspace(1) %g, ptr addrspace(3) %l, i32 16, i32 0, i32 0)
+  %q = getelementptr i32, ptr addrspace(3) %l, i32 1
+  %v = load volatile i32, ptr addrspace(3) %q
+  %o = getelementptr i32, ptr addrspace(1) %out, i32 %i
+  store i32 %v, ptr addrspace(1) %o
+  ret void
+}
