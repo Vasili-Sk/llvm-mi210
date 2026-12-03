@@ -2397,6 +2397,23 @@ bool AMDGPUInstructionSelector::selectG_INTRINSIC_W_SIDE_EFFECTS(
     MachineInstr &I) const {
   Intrinsic::ID IntrinsicID = cast<GIntrinsic>(I).getIntrinsicID();
   switch (IntrinsicID) {
+  case Intrinsic::amdgcn_global_load_cache_b32:
+  case Intrinsic::amdgcn_global_store_cache_b32: {
+    bool IsStore = IntrinsicID == Intrinsic::amdgcn_global_store_cache_b32;
+    unsigned PtrIdx = IsStore ? 1 : 2;
+    auto MIB = BuildMI(*I.getParent(), I, I.getDebugLoc(),
+                      TII.get(IsStore ? AMDGPU::GLOBAL_STORE_DWORD
+                                      : AMDGPU::GLOBAL_LOAD_DWORD));
+    if (!IsStore)
+      MIB.addDef(I.getOperand(0).getReg());
+    MIB.addUse(I.getOperand(PtrIdx).getReg());
+    if (IsStore)
+      MIB.addUse(I.getOperand(2).getReg());
+    MIB.addImm(0).addImm(I.getOperand(3).getImm()).cloneMemRefs(I);
+    I.eraseFromParent();
+    constrainSelectedInstRegOperands(*MIB, TII, TRI, RBI);
+    return true;
+  }
   case Intrinsic::amdgcn_end_cf:
     return selectEndCfIntrinsic(I);
   case Intrinsic::amdgcn_ds_ordered_add:

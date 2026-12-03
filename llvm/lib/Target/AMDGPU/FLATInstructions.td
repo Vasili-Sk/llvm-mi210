@@ -1872,6 +1872,17 @@ multiclass GlobalFLATStorePats<FLAT_Pseudo inst, SDPatternOperator node,
   }
 }
 
+let SubtargetPredicate = isGFX90AOnly in {
+  def : GCNPat<
+    (i32 (int_amdgcn_global_load_cache_b32
+      (GlobalOffset (i64 VReg_64:$ptr), i32:$offset), (i32 timm:$cpol))),
+    (GLOBAL_LOAD_DWORD $ptr, $offset, $cpol)>;
+  def : GCNPat<
+    (int_amdgcn_global_store_cache_b32
+      (GlobalOffset (i64 VReg_64:$ptr), i32:$offset), i32:$data, (i32 timm:$cpol)),
+    (GLOBAL_STORE_DWORD $ptr, VGPR_32:$data, $offset, $cpol)>;
+}
+
 def global_load_b128_intrin_pat : PatFrag<
   (ops node:$ptr),
   (int_amdgcn_global_load_b128 $ptr, srcvalue)>;

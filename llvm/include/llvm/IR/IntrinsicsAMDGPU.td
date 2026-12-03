@@ -960,6 +960,20 @@ class AMDGPUGlobalLoad : Intrinsic <
   [SDNPMemOperand, SDNPMayLoad]
 >;
 
+// Exact gfx90a GLC/SLC policy. These accesses are not volatile or atomic.
+def int_amdgcn_global_load_cache_b32 : Intrinsic<
+  [llvm_i32_ty], [global_ptr_ty, llvm_i32_ty],
+  [IntrReadMem, IntrArgMemOnly, ReadOnly<ArgIndex<0>>,
+   NoCapture<ArgIndex<0>>, Align<ArgIndex<0>, 4>, ImmArg<ArgIndex<1>>,
+   IntrWillReturn, IntrNoCallback, IntrNoFree], "",
+  [SDNPMemOperand, SDNPMayLoad]>;
+def int_amdgcn_global_store_cache_b32 : Intrinsic<
+  [], [global_ptr_ty, llvm_i32_ty, llvm_i32_ty],
+  [IntrWriteMem, IntrArgMemOnly, WriteOnly<ArgIndex<0>>,
+   NoCapture<ArgIndex<0>>, Align<ArgIndex<0>, 4>, ImmArg<ArgIndex<2>>,
+   IntrWillReturn, IntrNoCallback, IntrNoFree], "",
+  [SDNPMemOperand, SDNPMayStore]>;
+
 def int_amdgcn_global_store_b128 : AMDGPUGlobalStore;
 def int_amdgcn_global_load_b128 : AMDGPUGlobalLoad;
 } // TargetPrefix = "amdgcn"

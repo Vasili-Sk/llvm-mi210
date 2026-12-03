@@ -1,0 +1,38 @@
+# RUN: llc -mtriple=amdgcn-amd-amdhsa -mcpu=gfx90a -run-pass=reg-bank-select -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=LEGACY
+# RUN: llc -mtriple=amdgcn-amd-amdhsa -mcpu=gfx90a -run-pass=amdgpu-reg-bank-select,amdgpu-reg-bank-legalize -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=ACTIVE
+--- |
+  define amdgpu_kernel void @uniform(ptr addrspace(1) %p) { ret void }
+  define amdgpu_kernel void @divergent(ptr addrspace(1) %p) { ret void }
+...
+---
+name: uniform
+legalized: true
+body: |
+  bb.0:
+    liveins: $sgpr0_sgpr1
+    ; LEGACY-LABEL: name: uniform
+    ; LEGACY: %{{[0-9]+}}:vgpr(i32) = G_INTRINSIC_W_SIDE_EFFECTS intrinsic(@llvm.amdgcn.global.load.cache.b32), %{{[0-9]+}}(p1), 2
+    ; LEGACY: G_INTRINSIC_W_SIDE_EFFECTS intrinsic(@llvm.amdgcn.global.store.cache.b32), %{{[0-9]+}}(p1), %{{[0-9]+}}(i32), 0
+    ; ACTIVE-LABEL: name: uniform
+    ; ACTIVE: %{{[0-9]+}}:vgpr(i32) = G_INTRINSIC_W_SIDE_EFFECTS intrinsic(@llvm.amdgcn.global.load.cache.b32), %{{[0-9]+}}(p1), 2
+    ; ACTIVE: G_INTRINSIC_W_SIDE_EFFECTS intrinsic(@llvm.amdgcn.global.store.cache.b32), %{{[0-9]+}}(p1), %{{[0-9]+}}(i32), 0
+    %0:_(p1) = COPY $sgpr0_sgpr1
+    %1:_(i32) = G_INTRINSIC_W_SIDE_EFFECTS intrinsic(@llvm.amdgcn.global.load.cache.b32), %0, 2 :: (load (i32) from %ir.p)
+    G_INTRINSIC_W_SIDE_EFFECTS intrinsic(@llvm.amdgcn.global.store.cache.b32), %0, %1, 0 :: (store (i32) into %ir.p)
+    S_ENDPGM 0
+...
+---
+name: divergent
+legalized: true
+body: |
+  bb.0:
+    liveins: $vgpr0_vgpr1
+    ; LEGACY-LABEL: name: divergent
+    ; LEGACY: %{{[0-9]+}}:vgpr(i32) = G_INTRINSIC_W_SIDE_EFFECTS intrinsic(@llvm.amdgcn.global.load.cache.b32), %{{[0-9]+}}(p1), 0
+    ; ACTIVE-LABEL: name: divergent
+    ; ACTIVE: %{{[0-9]+}}:vgpr(i32) = G_INTRINSIC_W_SIDE_EFFECTS intrinsic(@llvm.amdgcn.global.load.cache.b32), %{{[0-9]+}}(p1), 0
+    %0:_(p1) = COPY $vgpr0_vgpr1
+    %1:_(i32) = G_INTRINSIC_W_SIDE_EFFECTS intrinsic(@llvm.amdgcn.global.load.cache.b32), %0, 0 :: (load (i32) from %ir.p)
+    G_INTRINSIC_W_SIDE_EFFECTS intrinsic(@llvm.amdgcn.global.store.cache.b32), %0, %1, 2 :: (store (i32) into %ir.p)
+    S_ENDPGM 0
+...

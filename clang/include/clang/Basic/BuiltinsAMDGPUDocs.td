@@ -85,6 +85,30 @@ for prefetching data and instructions.
 // ABI / Special Register Builtins — Documentation records
 //===----------------------------------------------------------------------===//
 
+def DocCatAMDGPUGlobalCache : DocumentationCategory<"Global Cache Policy Builtins">;
+
+def DocGlobalCacheB32 : Documentation {
+  let Category = DocCatAMDGPUGlobalCache;
+  let Content = [{
+On gfx90a, load or store four bytes of object representation with exact GLC/SLC
+policy. The load takes (pointer, policy) and returns unsigned int. The store
+takes (pointer, unsigned_bits, policy). Policy must be an integer constant:
+0 = none, 1 = GLC, 2 = SLC, 3 = GLC|SLC. Other bits are not supported.
+
+The pointer must use address space 0 or 1. Pointers to object storage passed as
+``void *`` are also accepted. An address-space-0 pointer must point to global
+memory. The access requires four-byte alignment and four accessible
+bytes in a live object. Loads accept const objects. Stores reject const objects.
+Both operations reject volatile and atomic objects. They transfer raw bits and
+do not impose an integer effective type. Use bit-preserving conversions for
+float or signed wrappers.
+
+These are non-atomic, non-volatile accesses. Normal data-race rules apply.
+Policy does not provide synchronization, a fence, or a fresh value. An unused
+load can be removed. SLC does not promise disabled L2 or an HBM transaction.
+}];
+}
+
 def DocABIDispatchPtr : Documentation {
   let Category = DocCatAMDGPUABI;
   let Content = [{

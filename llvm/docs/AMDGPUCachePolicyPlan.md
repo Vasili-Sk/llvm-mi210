@@ -2,7 +2,8 @@
 
 ## 1. Scope and decision
 
-This is an implementation plan. The new compiler interface is not implemented.
+This is the approved implementation plan. The fixed b32 interface is now implemented.
+See [AMDGPUCachePolicyB32.md](AMDGPUCachePolicyB32.md) for the API and test evidence.
 
 Target: MI210, `gfx90a` only.
 Source base: `e1d0ff2803b174d23fd4ebd11e72a815eac1e4b6`.
@@ -114,7 +115,7 @@ These are checked builtins, not ordinary function declarations. Data width is fi
 
 Required rules:
 
-- Accept normal C/HIP address-space-0 object pointers and explicit address-space-1 object pointers.
+- Accept normal C/HIP address-space-0 object pointers and explicit address-space-1 object pointers. This includes pointers to object storage passed as `void *` or `const void *`. It does not make `void` an object type. The same qualifier checks apply.
 - A caller who passes an AS0 pointer must guarantee that it points to global memory. This is an explicit global-only operation, not a claim that every generic pointer is global.
 - CodeGen converts an accepted AS0 pointer to AS1 with `addrspacecast`. Preserve the pointer value. Do not round-trip it through an integer or construct a buffer descriptor.
 - Reject known LDS, private, constant, resource, function, and other unsupported pointer address spaces in the first release.
@@ -284,4 +285,4 @@ It reports the scalar-policy and unsupported-DLC defects, the uniform non-tempor
 
 To reproduce the plain-HIP pointer issue without a runtime, compile a HIP source with `int generic(int *p)` and `int global(int __attribute__((address_space(1))) *p)` device functions. Use the released compiler with `-cc1 -triple amdgcn-amd-amdhsa -target-cpu gfx90a -x hip -fcuda-is-device -emit-llvm`. Their arguments are `ptr` and `ptr addrspace(1)`. Calling the AS1 function with the ordinary pointer gives an address-space conversion diagnostic. The proposed checked builtin must handle this case explicitly.
 
-No new compiler implementation or GPU cache-effect result is claimed.
+This baseline does not test the new pointer interface. It makes no GPU cache-effect claim.

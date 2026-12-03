@@ -1,0 +1,139 @@
+# gfx90a global cache b32 builtins
+
+## Public interface
+
+```c
+unsigned __builtin_amdgcn_global_load_cache_b32(pointer, constant_policy);
+void __builtin_amdgcn_global_store_cache_b32(pointer, unsigned_bits, constant_policy);
+```
+
+These checked builtins support C and HIP device code on `gfx90a` only.
+The pointer must point to object storage in address space 0 or 1.
+The interface also accepts storage pointers passed as `void *` or `const void *`.
+This does not make `void` an object type.
+Const-store and volatile/atomic restrictions still apply.
+An AS0 caller must guarantee that the object is in global memory.
+CodeGen converts AS0 to AS1 with `addrspacecast`.
+It keeps the source pointer as the alias identity.
+It does not create a resource descriptor or integer-pointee TBAA.
+
+Each access transfers four bytes of object representation.
+The object must be live and aligned to four bytes.
+A load requires four readable bytes.
+A store requires four writable bytes.
+Misaligned calls violate the precondition.
+The compiler does not add a runtime alignment check.
+Loads accept const pointees.
+Stores reject const pointees.
+Both operations reject volatile and atomic pointees before implicit conversions.
+Use a bit-preserving conversion for signed or float wrappers.
+
+| Policy | Exact fields |
+|---|---|
+| 0 | None |
+| 1 | GLC |
+| 2 | SLC |
+| 3 | GLC and SLC |
+
+The policy must be an integer constant expression.
+The compiler rejects all other bits, including DLC, SCC, and software bits.
+Zero means exact zero, not a compiler-selected default.
+
+These accesses are non-volatile and non-atomic.
+Normal data-race rules apply.
+The policy does not provide a fence, ordering, synchronization, or a fresh value.
+An unused load can be removed.
+SLC does not promise disabled L2 or one HBM transaction per access.
+
+## IR and machine operations
+
+```llvm
+i32 @llvm.amdgcn.global.load.cache.b32(ptr addrspace(1), i32 immarg)
+void @llvm.amdgcn.global.store.cache.b32(ptr addrspace(1), i32, i32 immarg)
+```
+
+The pointer argument has alignment 4 and does not escape.
+The load reads argument memory only.
+The store writes argument memory only.
+Neither operation is speculatable.
+The intrinsic keeps its policy until instruction selection.
+
+The shared `SITargetLowering::getTgtMemIntrinsic` path validates the target and policy.
+LLVM verification checks fixed types, address spaces, and `immarg`.
+The shared path rejects `!nontemporal` metadata.
+It supplies the real pointer, offset 0, size 4, alignment 4, and access flags.
+Its MMOs are non-volatile and `NotAtomic`.
+It does not derive `MONonTemporal` from SLC.
+
+Both selectors use existing `GLOBAL_LOAD_DWORD` and `GLOBAL_STORE_DWORD` encodings.
+Uniform addresses also use VMEM.
+The active register-bank rules and legacy mappings put these operands in VGPRs.
+Generic GlobalISel intrinsic legalization already keeps the fixed types and immediate.
+No custom legalization or new target node is needed.
+Late memory legalization keeps the exact fields.
+No changes to ordinary memory operations or atomics are required.
+
+## Test evidence
+
+Source base before this change: `787c45052394e4ddc5a1f2262c317806a5860c3b`.
+Candidate tools: `~/scratch/cache-policy-implementation/build/bin`.
+Released `../bin`, `../lib`, and `BUILD-INFO.txt` remain unchanged.
+
+- Eight new lit files pass. They cover C, HIP, templates, diagnostics, both selectors, MMOs after memory legalization, both register-bank paths, direct IR/bitcode rejection, dead loads, alias dependencies, and distinct policies.
+- The new harness passes 128 object-word checks. It covers all four policies, uniform/divergent addresses, O0/O2/O3, and real linker LTO. It tests both selectors. GlobalISel fallback is disabled.
+- The harness passes 40 invalid-policy checks. Each backend rejects five invalid values for each operation through both IR and bitcode.
+- GPU correctness passes 32 kernel launches on `AMD Instinct MI210 (gfx90a:sramecc+:xnack-)`. This includes eight kernels per image for SelectionDAG, strict GlobalISel, and both LTO paths. The tests check raw values and the four-byte access range.
+- Seven related existing lit files pass.
+- The old-interface probe passes its 60 SelectionDAG encoding checks. It retains its known SMEM SLC/SCC loss, unsupported raw-DLC loss, and uniform non-temporal limitation. It does not test the new API.
+
+The full old strict-GlobalISel baseline still has the previously recorded unrelated
+`lds_base_0` failure in `AMDGPURegBankLegalizeHelper.cpp:2346`.
+This change does not fix that failure.
+No full LLVM/Clang suite pass or cache-effect measurement is claimed.
+
+## Reproduction
+
+All commands run from this source repository.
+Build outputs, caches, and logs stay outside the repository.
+
+```bash
+source ~/scratch/env.sh cache-policy-implementation
+ulimit -c 0
+W=$HOME/scratch/cache-policy-implementation
+B=$W/build/bin
+cmake -S llvm -B "$W/build" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER=/opt/rocm-7.2.1/llvm/bin/clang \
+  -DCMAKE_CXX_COMPILER=/opt/rocm-7.2.1/llvm/bin/clang++ \
+  -DLLVM_ENABLE_PROJECTS='clang;lld' -DLLVM_TARGETS_TO_BUILD=AMDGPU \
+  -DLLVM_ENABLE_ASSERTIONS=ON -DLLVM_INCLUDE_TESTS=ON \
+  -DLLVM_PARALLEL_LINK_JOBS=1 -DLLVM_USE_LINKER=lld
+ninja -C "$W/build" -j20 clang llc opt llvm-as llvm-dis llvm-objdump \
+  llvm-mc llvm-readelf llvm-link lld llvm-config FileCheck count not split-file
+"$B/llvm-lit" -sv clang/test/CodeGen/amdgpu-global-cache-b32* \
+  clang/test/Sema/amdgpu-global-cache-b32*.c \
+  llvm/test/CodeGen/AMDGPU/global-cache-b32*.ll \
+  llvm/test/CodeGen/AMDGPU/GlobalISel/global-cache-b32-regbank.mir \
+  llvm/test/Transforms/InstCombine/AMDGPU/global-cache-b32.ll
+python3 llvm/utils/amdgpu-global-cache-b32-test.py \
+  --bin "$B" --scratch "$W/probe"
+~/mi210_lock --status
+# Run each command only when the GPU is available.
+~/mi210_lock "$W/probe/runtime" "$W/probe/kernels-dag.hsaco"
+~/mi210_lock "$W/probe/runtime" "$W/probe/kernels-gi.hsaco"
+~/mi210_lock "$W/probe/runtime" "$W/probe/lto-dag.hsaco"
+~/mi210_lock "$W/probe/runtime" "$W/probe/lto-gi.hsaco"
+"$B/llvm-lit" -sv \
+  clang/test/CodeGenOpenCL/builtins-amdgcn-global-load-store.cl \
+  clang/test/CodeGenOpenCL/builtins-amdgcn-global-load-lds{,-base}.cl \
+  llvm/test/CodeGen/AMDGPU/global-load-saddr-to-vaddr.ll \
+  llvm/test/CodeGen/AMDGPU/merge-global-load-store.mir \
+  llvm/test/CodeGen/AMDGPU/gfx90a-as8-global-load-lds-x4{,-invalid}.ll
+python3 llvm/utils/amdgpu-cache-policy-probe.py \
+  --bin "$B" --scratch "$W/old-interface-baseline"
+```
+
+The runtime harness needs native ROCm headers and `libamdhip64`.
+Its default ROCm path is `/opt/rocm-7.2.1`.
+It uses the system `g++` for host code and the candidate tools for device code.
+The LLVM target-triple deprecation warning does not change the test results.

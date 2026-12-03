@@ -2337,6 +2337,12 @@ RegBankLegalizeRules::RegBankLegalizeRules(const GCNSubtarget &_ST,
       .Div(S32, {{Vgpr32}, {IntrId, Vgpr32, VgprV2S16, Vgpr32}})
       .Uni(S32, {{UniInVgprS32}, {IntrId, Vgpr32, VgprV2S16, Vgpr32}});
 
+  addRulesForIOpcs({amdgcn_global_load_cache_b32})
+      .Any({{DivS32}, {{Vgpr32}, {IntrId, VgprP1, Imm}}})
+      .Any({{UniS32}, {{UniInVgprS32}, {IntrId, VgprP1, Imm}}});
+  addRulesForIOpcs({amdgcn_global_store_cache_b32})
+      .Any({{}, {{}, {IntrId, VgprP1, Vgpr32, Imm}}});
+
   addRulesForIOpcs({amdgcn_global_load_b128}, StandardB)
       .Uni(B128, {{UniInVgprB128}, {IntrId, SgprP1}})
       .Div(B128, {{VgprB128}, {IntrId, VgprP1}});

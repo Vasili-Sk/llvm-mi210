@@ -1036,6 +1036,21 @@ Value *CodeGenFunction::EmitAMDGPUBuiltinExpr(unsigned BuiltinID,
     llvm::Function *F = CGM.getIntrinsic(IID, {Args[0]->getType()});
     return Builder.CreateCall(F, {Args});
   }
+  case AMDGPU::BI__builtin_amdgcn_global_load_cache_b32:
+  case AMDGPU::BI__builtin_amdgcn_global_store_cache_b32: {
+    bool IsStore = BuiltinID == AMDGPU::BI__builtin_amdgcn_global_store_cache_b32;
+    Value *Ptr = EmitScalarExpr(E->getArg(0));
+    Ptr = Builder.CreatePointerCast(Ptr, llvm::PointerType::get(getLLVMContext(), 1));
+    SmallVector<Value *, 3> Args{Ptr};
+    if (IsStore)
+      Args.push_back(EmitScalarExpr(E->getArg(1)));
+    Args.push_back(Builder.getInt32(E->getArg(IsStore ? 2 : 1)
+                                       ->EvaluateKnownConstInt(getContext())
+                                       .getZExtValue()));
+    return Builder.CreateCall(CGM.getIntrinsic(
+        IsStore ? Intrinsic::amdgcn_global_store_cache_b32
+                : Intrinsic::amdgcn_global_load_cache_b32), Args);
+  }
   case AMDGPU::BI__builtin_amdgcn_global_load_b128:
   case AMDGPU::BI__builtin_amdgcn_global_store_b128: {
     const bool IsStore =
