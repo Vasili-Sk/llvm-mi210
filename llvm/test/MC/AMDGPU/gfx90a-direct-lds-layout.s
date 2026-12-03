@@ -3,9 +3,9 @@
 // RUN: llvm-objdump -s -j .rodata %t.o | FileCheck --check-prefix=RODATA %s
 // RUN: llvm-objdump -s -j .text.obs %t.o | FileCheck --check-prefix=OBS %s
 
-// A repair that is pending when a location directive runs must be emitted
-// before the directive. Otherwise the repair moves the label the directive
-// aligned, or lands in a section that the directive switched to.
+// Automatic mode emits the repair with the marked read, so a location
+// directive always runs after a complete repair. The checks below pin that
+// placement against a future rewrite of the emission point.
 
 // An alignment directive keeps its padding.
 // SYM: 0000000000000100 {{.*}} k_aligned

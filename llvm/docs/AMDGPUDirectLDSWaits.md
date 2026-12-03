@@ -22,7 +22,7 @@ The machine pass repairs a read before its consumer, and a later DS operation th
 
 `.amdgpu_gfx90a_direct_lds_hazard automatic` always emits the reread and the move immediately after the marked read. A later directive, label, alignment, section switch, conditional, assignment or control transfer then needs no special handling.
 
-`.amdgpu_gfx90a_direct_lds_hazard manual` and `manual_no_warn` keep the deferred analysis: a later DS operation that satisfies the rule suppresses the repair, and an unresolved read is reported at the next consumer, control transfer, label or end of file. Use these modes for hand-written schedules where an exact instruction stream matters.
+`.amdgpu_gfx90a_direct_lds_hazard manual` and `manual_no_warn` keep the deferred analysis. A later DS operation that satisfies the rule suppresses the repair. An unresolved read is reported by `manual` at the next consumer, control transfer, directive, label or end of file, and silently cleared by `manual_no_warn`. Use these modes for hand-written schedules where an exact instruction stream matters.
 
 ## Verified hot loops
 

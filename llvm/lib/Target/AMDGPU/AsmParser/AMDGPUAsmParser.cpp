@@ -6042,10 +6042,13 @@ bool AMDGPUAsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
       const bool IsDirectLDSLoad =
           MII.getName(Inst.getOpcode()).starts_with("GLOBAL_LOAD_LDS_");
 
-      if (GFX90AMarkNextDSRead && !IsDSRead)
+      if (GFX90AMarkNextDSRead && !IsDSRead) {
+        GFX90AMarkNextDSRead = false;
         return Error(IDLoc, ".amdgpu_gfx90a_direct_lds_read must be followed "
                             "by a DS read instruction");
+      }
 
+      // Only the manual modes keep a pending read across instructions.
       if (GFX90AHasPendingDSRead) {
         bool ConsumesPending = false;
         bool OverwritesPending = false;
@@ -6147,39 +6150,41 @@ bool AMDGPUAsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
 
       if (GFX90AMarkNextDSRead) {
         GFX90AMarkNextDSRead = false;
-        GFX90AHasPendingDSRead = true;
-        RepairAfterThisInstruction =
+        const bool Automatic =
             GFX90AHazardPolicy == GFX90ADirectLDSHazardPolicy::Automatic;
-        if (GFX90AHazardPolicy ==
-                GFX90ADirectLDSHazardPolicy::Automatic &&
-            Inst.getOpcode() != AMDGPU::DS_READ_B32_vi)
+        if (Automatic && Inst.getOpcode() != AMDGPU::DS_READ_B32_vi)
           return Error(IDLoc, "automatic gfx90a direct-LDS hazard repair is "
                               "currently supported only for ds_read_b32");
-        GFX90APendingDSRead = Inst;
-        GFX90APendingDSReadLoc = IDLoc;
         int AddrIdx = AMDGPU::getNamedOperandIdx(Inst.getOpcode(),
                                                  AMDGPU::OpName::addr);
         assert(AddrIdx >= 0 && unsigned(AddrIdx) < Inst.getNumOperands() &&
                Inst.getOperand(AddrIdx).isReg());
-        GFX90APendingDSReadAddr = Inst.getOperand(AddrIdx).getReg();
-        GFX90APendingDSReadDefs.clear();
+        MCRegister ReadAddr = Inst.getOperand(AddrIdx).getReg();
+        SmallVector<MCRegister, 4> ReadDefs;
         for (unsigned I = 0, E = std::min<unsigned>(Desc.getNumDefs(),
                                                     Inst.getNumOperands());
              I != E; ++I) {
           if (!Inst.getOperand(I).isReg())
             continue;
           MCRegister Def = Inst.getOperand(I).getReg();
-          if (GFX90AHazardPolicy ==
-                  GFX90ADirectLDSHazardPolicy::Automatic &&
-              getMRI()->regsOverlap(Def, GFX90APendingDSReadAddr))
+          if (Automatic && getMRI()->regsOverlap(Def, ReadAddr))
             return Error(IDLoc, "automatic gfx90a direct-LDS hazard repair "
                                 "requires distinct DS-read destination and "
                                 "address registers");
           if (getMRI()->regsOverlap(Def, GFX90ADummyVGPR))
             return Error(IDLoc, "gfx90a direct-LDS hazard scratch VGPR must "
                                 "not overlap the marked read destination");
-          GFX90APendingDSReadDefs.push_back(Def);
+          ReadDefs.push_back(Def);
         }
+
+        // The read is valid. Only now does it become pending state, so a
+        // rejected read cannot leak into end of file or a later statement.
+        GFX90APendingDSRead = Inst;
+        GFX90APendingDSReadLoc = IDLoc;
+        GFX90APendingDSReadAddr = ReadAddr;
+        GFX90APendingDSReadDefs = ReadDefs;
+        GFX90AHasPendingDSRead = true;
+        RepairAfterThisInstruction = Automatic;
       }
     }
 
@@ -6191,10 +6196,8 @@ bool AMDGPUAsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
     // move. The eager form needs no deferred state, so a later directive, label,
     // alignment, section switch or conditional cannot observe a moved location.
     // The manual modes keep the deferred analysis for expert schedules.
-    if (RepairAfterThisInstruction) {
-      RepairAfterThisInstruction = false;
+    if (RepairAfterThisInstruction)
       resolveGFX90ADirectLDSHazard(Out, IDLoc, "the repair follows the read");
-    }
     return false;
   }
 
@@ -7479,10 +7482,9 @@ void AMDGPUAsmParser::onEndOfFile() {
 }
 
 void AMDGPUAsmParser::flushPendingInstructions(MCStreamer &Out) {
-  // Anything that is not an instruction can observe or move the location, or
-  // switch the section. Resolve a pending repair first, so the repair cannot
-  // break an explicit alignment, land in another section, or report a stale
-  // location to a conditional expression.
+  // A directive ends the analysis of a pending manual read: resolution reports
+  // the unresolved read and clears the state. Automatic mode has no pending
+  // state, because it repairs the read in place.
   if (isGFX90A() && !isGFX940() && GFX90AHasPendingDSRead)
     resolveGFX90ADirectLDSHazard(Out, getLoc(), "the location is observed");
 }
