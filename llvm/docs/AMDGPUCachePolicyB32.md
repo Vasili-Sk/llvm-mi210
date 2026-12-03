@@ -112,54 +112,43 @@ No changes to ordinary memory operations or atomics are required.
 ## Test evidence
 
 Source base before this change: `787c45052394e4ddc5a1f2262c317806a5860c3b`.
-Prior released code revision: `a2805bdd8f27de3d51de144429b4e51d732dd5d0`.
+Released code revision: `cbebd5fc298443a9497046c973f41bc3c028bb71`.
 Released tools: `~/mi210_work/compiler/bin`.
+The installed compiler includes `__AMDCACHE`.
 The source build is `~/scratch/cache-policy-implementation/build`; it is disposable.
 `~/mi210_work/compiler/BUILD-INFO.txt` lists the staged tools and checksums.
 Other tools remain from the prior release. This task did not rebuild every installed helper.
-The retained `lib/clang/24` resource files matched the prior candidate byte for byte.
-The named-macro extension is a new candidate at
-`~/scratch/cache-policy-implementation/build/bin`.
-It has not been installed into the released tools.
-The prior release does not predefine `__AMDCACHE`.
+The retained `lib/clang/24` resource files match the release build byte for byte.
 
 - Thirteen new lit files pass. They cover C, HIP, templates, diagnostics, both selectors, MMOs after memory legalization, both register-bank paths, direct IR/bitcode rejection, dead loads, alias dependencies, and distinct policies.
 - The new harness uses all four named policy expressions for device source and passes 128 object-word checks. It covers all four policies, uniform/divergent addresses, O0/O2/O3, and real linker LTO. It tests both selectors. GlobalISel fallback is disabled.
 - The harness passes 40 invalid-policy checks. Each backend rejects five invalid values for each operation through both IR and bitcode.
 - GPU correctness passes 32 kernel launches on `AMD Instinct MI210 (gfx90a:sramecc+:xnack-)`. This includes eight kernels per image for SelectionDAG, strict GlobalISel, and both LTO paths. The tests check raw values and the four-byte access range.
-- Seven related existing lit files pass.
+- Nine existing lit files pass: seven related API/backend files and two AMDGPU preprocessing files. The total is 22 passing lit files.
 - The old-interface probe passes its 60 SelectionDAG encoding checks. It retains its known SMEM SLC/SCC loss, unsupported raw-DLC loss, and uniform non-temporal limitation. It does not test the new API.
 
 The frontend review fixes also pass namespace-scope load/store `decltype` tests.
 These include dependent and nondependent templates in C++ and HIP.
 Alignment tests cover known offsets 1, 2, and 3, explicit void casts, aligned
 offsets 0 and 4, unknown pointers, weak base alignment, and side effects.
-Independent implementation review returned PASS after the frontend fixes.
-It repeated ten new and seven related lit files, 128 object checks, 40 policy
-rejections, 32 supplied GPU launches, and 16 extra offset GPU launches.
-It also checked namespace queries, SFINAE, original qualifiers, wide policies,
-and conservative alignment handling. No implementation blocker remained.
+Independent implementation and named-policy reviews returned PASS.
+They checked the frontend fixes, policy preservation, macro expansion, target-ID
+features, bad selectors, and language/target boundaries. The final named-policy
+review repeated all 22 lit files, 128 encoding checks, 40 policy rejections,
+and 32 GPU launches. No blocker remained.
+
+Three named-policy lit files check macro availability, integer constant
+expressions, namespace isolation, bad selector tokens, and C/C++/HIP calls.
+The language guard excludes OpenCL, assembly preprocessing, and other
+unsupported dialects. All five macro definitions are absent there.
+The naming extension does not change the backend.
 
 The manager refreshed the release revision stamp without changing source code.
-The release build passed all 17 focused lit files again.
-Installed tool files then matched that build by SHA-256 or symlink target.
-The installed tools passed the 128 encoding checks, 40 policy rejections,
-32 GPU launches, and 60 old-interface encoding checks again.
+The release build passed all 22 focused lit files again.
+Installed tool files matched that build by SHA-256 or symlink target.
+The installed tools passed the macro-based 128 encoding checks, 40 policy
+rejections, 32 GPU launches, and 60 old-interface encoding checks again.
 `toolchain-build.sh --verify-only` also passed after staging.
-
-The named-macro candidate passes the thirteen new and seven related lit files.
-It passes the 128 encoding checks, 40 invalid-policy checks, and 32 GPU launches
-with macro-generated images. Three new lit files check macro availability,
-integer constant expressions, namespace isolation, bad selector tokens, and
-C/C++/HIP builtin calls. Two existing AMDGPU preprocessing files also pass.
-The backend is unchanged.
-The first naming-extension review repeated all 22 lit files, 128 encoding checks,
-40 policy rejections, and 32 GPU launches. It also passed 12 target-ID feature
-cases, 24 invalid-selector cases, and seven host/target absence cases.
-It found macro exposure in OpenCL and assembly preprocessing.
-The language guard now excludes these modes and other unsupported dialects.
-Availability tests check that all five definitions are absent there.
-This scope fix still needs independent review.
 
 The full old strict-GlobalISel baseline still has the previously recorded unrelated
 `lds_base_0` failure in `AMDGPURegBankLegalizeHelper.cpp:2346`.
@@ -212,9 +201,7 @@ python3 llvm/utils/amdgpu-cache-policy-probe.py \
   --bin "$B" --scratch "$W/old-interface-baseline"
 ```
 
-After independent review and manager staging, use these commands to check the
-installed naming extension. The current prior release cannot run the updated
-macro-based probe. Its recorded checks above used the numeric-policy probe.
+Use these commands to check the installed naming extension with the macro-based probe:
 
 ```bash
 source ~/scratch/env.sh cache-policy-release
