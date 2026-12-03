@@ -18,6 +18,12 @@ A DS read increments `lgkmcnt`. An ALU or MFMA instruction that consumes its res
 
 Data completion does not resolve the gfx90a first-read direct-LDS hazard. After the first aliasing DS read, issue one more useful DS operation before consuming the first result. If no useful operation is available, use the proven reread repair. Do not replace this rule with a stronger wait.
 
+The machine pass repairs a read before its consumer, and a later DS operation that already satisfies the rule suppresses the repair.
+
+`.amdgpu_gfx90a_direct_lds_hazard automatic` always emits the reread and the move immediately after the marked read. A later directive, label, alignment, section switch, conditional, assignment or control transfer then needs no special handling.
+
+`.amdgpu_gfx90a_direct_lds_hazard manual` and `manual_no_warn` keep the deferred analysis: a later DS operation that satisfies the rule suppresses the repair, and an unresolved read is reported at the next consumer, control transfer, label or end of file. Use these modes for hand-written schedules where an exact instruction stream matters.
+
 ## Verified hot loops
 
 The offsets below are relative to the linked function symbol. The source was unchanged at compiler commit `44d44e8a0`.

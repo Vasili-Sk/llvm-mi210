@@ -1389,7 +1389,10 @@ class AMDGPUAsmParser : public MCTargetAsmParser {
   SmallPtrSet<const MCSymbol *, 8> AMDHSAKernelSymbols;
 
   // A marked gfx90a read from a freshly direct-written LDS slot must be
-  // followed by one more DS operation before its result is consumed.
+  // followed by one more DS operation before its result is consumed. Automatic
+  // mode emits the proven reread and move immediately after the marked read.
+  // The manual modes track the pending read so that expert schedules can let a
+  // later DS operation satisfy the rule.
   enum class GFX90ADirectLDSHazardPolicy {
     Automatic,
     Manual,
@@ -6028,6 +6031,10 @@ bool AMDGPUAsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
     }
     emitTargetDirective();
 
+    // Set when this instruction is a marked read that automatic mode repairs
+    // immediately after the read.
+    bool RepairAfterThisInstruction = false;
+
     if (isGFX90A() && !isGFX940()) {
       const MCInstrDesc &Desc = MII.get(Inst.getOpcode());
       const bool IsDS = SIInstrFlags::isDS(Desc);
@@ -6141,6 +6148,8 @@ bool AMDGPUAsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
       if (GFX90AMarkNextDSRead) {
         GFX90AMarkNextDSRead = false;
         GFX90AHasPendingDSRead = true;
+        RepairAfterThisInstruction =
+            GFX90AHazardPolicy == GFX90ADirectLDSHazardPolicy::Automatic;
         if (GFX90AHazardPolicy ==
                 GFX90ADirectLDSHazardPolicy::Automatic &&
             Inst.getOpcode() != AMDGPU::DS_READ_B32_vi)
@@ -6177,6 +6186,15 @@ bool AMDGPUAsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
     Out.emitInstruction(Inst, getSTI());
     // Record for kernel prologue checking.
     OpcodeStream.push_back(Inst.getOpcode());
+
+    // Automatic mode always follows the marked read with the proven re-read and
+    // move. The eager form needs no deferred state, so a later directive, label,
+    // alignment, section switch or conditional cannot observe a moved location.
+    // The manual modes keep the deferred analysis for expert schedules.
+    if (RepairAfterThisInstruction) {
+      RepairAfterThisInstruction = false;
+      resolveGFX90ADirectLDSHazard(Out, IDLoc, "the repair follows the read");
+    }
     return false;
   }
 

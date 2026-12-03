@@ -21,17 +21,20 @@ s_waitcnt vmcnt(0)
 ds_read_b32 v3, v4
 v_add_u32_e32 v5, v3, v6
 
-// A useful later DS read satisfies the marked read. No repair is emitted.
+// Automatic mode always repairs the marked read, even when a later DS read is
+// present. Only the manual modes can keep the later DS pipeline.
 
 // ASM: global_load_dwordx3 v2, s[4:5] lds
 // ASM: ds_read_b32 v7, v8
+// ASM-NEXT: ds_read_b32 v24, v8
+// ASM-NEXT: v_mov_b32_e32 v7, v24
 // ASM-NEXT: ds_read_b32 v9, v10
-// ASM-NOT: ds_read_b32 v7, v8
 // ASM: v_add_u32_e32 v11, v7, v9
 // DIS: global_load_dwordx3 v2, s[4:5] lds
 // DIS: ds_read_b32 v7, v8
+// DIS-NEXT: ds_read_b32 v24, v8
+// DIS-NEXT: v_mov_b32_e32 v7, v24
 // DIS-NEXT: ds_read_b32 v9, v10
-// DIS-NOT: ds_read_b32 v7, v8
 // DIS: v_add_u32_e32 v11, v7, v9
 global_load_dwordx3 v2, s[4:5] lds
 s_waitcnt vmcnt(0)
@@ -264,12 +267,12 @@ s_sendmsghalt sendmsg(0)
 ds_read_b32 v22, v23
 s_sethalt 1
 
-// S_SETHALT with the halt bit clear does not stop the wave, so the repair
-// stays at the consumer.
+// S_SETHALT with the halt bit clear does not stop the wave. Automatic mode has
+// already repaired the read, so the move precedes the instruction.
 // ASM: ds_read_b32 v22, v23
-// ASM-NEXT: s_sethalt 0
 // ASM-NEXT: ds_read_b32 v24, v23
 // ASM-NEXT: v_mov_b32_e32 v22, v24
+// ASM-NEXT: s_sethalt 0
 .amdgpu_gfx90a_direct_lds_read v24
 ds_read_b32 v22, v23
 s_sethalt 0

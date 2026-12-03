@@ -542,35 +542,6 @@ private:
     DK_END
   };
 
-  /// A conditional directive evaluates an expression that can observe the
-  /// current location.
-  static bool isConditionalDirective(DirectiveKind Kind) {
-    switch (Kind) {
-    case DK_IF:
-    case DK_IFEQ:
-    case DK_IFGE:
-    case DK_IFGT:
-    case DK_IFLE:
-    case DK_IFLT:
-    case DK_IFNE:
-    case DK_IFB:
-    case DK_IFNB:
-    case DK_IFC:
-    case DK_IFNC:
-    case DK_IFEQS:
-    case DK_IFNES:
-    case DK_IFDEF:
-    case DK_IFNDEF:
-    case DK_IFNOTDEF:
-    case DK_ELSEIF:
-    case DK_ELSE:
-    case DK_ENDIF:
-      return true;
-    default:
-      return false;
-    }
-  }
-
   /// Maps directive name --> DirectiveKind enum, for
   /// directives parsed by this class.
   StringMap<DirectiveKind> DirectiveKindMap;
@@ -1827,10 +1798,6 @@ bool AsmParser::parseStatement(ParseStatementInfo &Info,
   DirectiveKind DirKind = (DirKindIt == DirectiveKindMap.end())
                               ? DK_NO_DIRECTIVE
                               : DirKindIt->getValue();
-  // A conditional expression can observe the location, and a target parser can
-  // hold instructions that move it. Flush that work before the expression runs.
-  if (isConditionalDirective(DirKind))
-    getTargetParser().flushPendingInstructions(getStreamer());
   switch (DirKind) {
   default:
     break;
@@ -1935,8 +1902,6 @@ bool AsmParser::parseStatement(ParseStatementInfo &Info,
     if (discardLTOSymbol(IDVal))
       return false;
 
-    // A label must not be separated from work that moves the location.
-    getTargetParser().flushPendingInstructions(getStreamer());
     getTargetParser().doBeforeLabelEmit(Sym, IDLoc);
 
     // Emit the label.
@@ -1957,8 +1922,6 @@ bool AsmParser::parseStatement(ParseStatementInfo &Info,
   // Check for an assignment statement.
   //   ::= identifier '='
   if (Lexer.is(AsmToken::Equal) && getTargetParser().equalIsAsmAssignment()) {
-    // The assignment can observe the location.
-    getTargetParser().flushPendingInstructions(getStreamer());
     Lex();
     return parseAssignment(IDVal, AssignmentKind::Equal);
   }
