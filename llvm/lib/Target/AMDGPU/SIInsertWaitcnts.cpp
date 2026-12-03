@@ -3594,44 +3594,53 @@ bool SIInsertWaitcnts::fixGFX90ADirectLDSReadHazards() {
   auto InsertDummyRead = [&](MachineBasicBlock &MBB,
                              MachineBasicBlock::iterator InsertBefore,
                              MachineInstr *PendingRead, const DebugLoc &DL) {
-    if (PendingRead->getOpcode() != AMDGPU::DS_READ_B32_gfx9) {
-      if (PendingRead->getOpcode() != AMDGPU::DS_READ2_B32_gfx9)
-        report_fatal_error("automatic gfx90a direct-LDS hazard repair is "
-                           "currently supported only for ds_read_b32 and "
-                           "ds_read2_b32");
-      MachineInstr *Duplicate = MF.CloneMachineInstr(PendingRead);
-      Duplicate->setDebugLoc(DL);
-      MBB.insert(InsertBefore, Duplicate);
-      return;
-    }
+    const unsigned Opc = PendingRead->getOpcode();
+    if (Opc != AMDGPU::DS_READ_B32_gfx9 && Opc != AMDGPU::DS_READ2_B32_gfx9)
+      report_fatal_error("automatic gfx90a direct-LDS hazard repair is "
+                         "currently supported only for ds_read_b32 and "
+                         "ds_read2_b32");
 
     const MachineOperand *Addr =
         TII.getNamedOperand(*PendingRead, AMDGPU::OpName::addr);
-    assert(Addr && Addr->isReg());
-    // The repaired read must address the same LDS word as the original read.
-    // Copy the offset and the gds flag; a hard-coded zero reads the wrong slot.
-    const MachineOperand *Offset =
-        TII.getNamedOperand(*PendingRead, AMDGPU::OpName::offset);
-    const MachineOperand *Gds =
-        TII.getNamedOperand(*PendingRead, AMDGPU::OpName::gds);
-    assert(Offset && Offset->isImm() && "ds_read_b32 offset must be an immediate");
-    assert(Gds && Gds->isImm() && "ds_read_b32 gds flag must be an immediate");
-    MCRegister Dst;
-    for (const MachineOperand &Def : PendingRead->defs())
-      if (Def.isReg() && Def.getReg()) {
-        Dst = Def.getReg().asMCReg();
-        break;
-      }
-    assert(Dst);
+    assert(Addr && Addr->isReg() && "ds_read address must be a register");
 
+    // Hold the address in a scratch register. The original address register can
+    // be rewritten before the repaired read runs.
     MCRegister Scratch = GetHazardScratchVGPR();
     BuildMI(MBB, PendingRead->getIterator(), PendingRead->getDebugLoc(),
             TII.get(AMDGPU::V_MOV_B32_e32), Scratch)
         .addReg(Addr->getReg());
-    BuildMI(MBB, InsertBefore, DL, TII.get(AMDGPU::DS_READ_B32_gfx9), Scratch)
-        .addReg(Scratch)
-        .addImm(Offset->getImm())
-        .addImm(Gds->getImm());
+
+    if (Opc == AMDGPU::DS_READ2_B32_gfx9) {
+      // The clone keeps both offsets, the gds flag and the memory references.
+      MachineInstr *Duplicate = MF.CloneMachineInstr(PendingRead);
+      Duplicate->setDebugLoc(DL);
+      int AddrIdx = AMDGPU::getNamedOperandIdx(Opc, AMDGPU::OpName::addr);
+      assert(AddrIdx >= 0);
+      Duplicate->getOperand(AddrIdx).setReg(Scratch);
+      MBB.insert(InsertBefore, Duplicate);
+      return;
+    }
+
+    // The repaired read must address the same LDS word as the original read.
+    // Copy the offset and the gds flag; a hard-coded zero reads another slot.
+    const MachineOperand *Offset =
+        TII.getNamedOperand(*PendingRead, AMDGPU::OpName::offset);
+    const MachineOperand *GDS =
+        TII.getNamedOperand(*PendingRead, AMDGPU::OpName::gds);
+    assert(Offset && Offset->isImm() && "ds_read offset must be an immediate");
+    assert(GDS && GDS->isImm() && "ds_read gds flag must be an immediate");
+
+    const MachineOperand *DstOp =
+        TII.getNamedOperand(*PendingRead, AMDGPU::OpName::vdst);
+    assert(DstOp && DstOp->isReg() && "ds_read_b32 must define its destination");
+    MCRegister Dst = DstOp->getReg().asMCReg();
+
+    auto Dummy =
+        BuildMI(MBB, InsertBefore, DL, TII.get(AMDGPU::DS_READ_B32_gfx9),
+                Scratch);
+    Dummy.addReg(Scratch).addImm(Offset->getImm()).addImm(GDS->getImm());
+    Dummy.cloneMemRefs(*PendingRead);
     BuildMI(MBB, InsertBefore, DL, TII.get(AMDGPU::V_MOV_B32_e32), Dst)
         .addReg(Scratch);
   };
@@ -3653,19 +3662,40 @@ bool SIInsertWaitcnts::fixGFX90ADirectLDSReadHazards() {
 
       if (!PendingLoads.empty()) {
         bool ConsumesPending = false;
-        for (Register Reg : PendingDefs)
-          if (MI.readsRegister(Reg, &TRI)) {
+        bool OverwritesPending = false;
+        for (Register Reg : PendingDefs) {
+          if (MI.readsRegister(Reg, &TRI))
             ConsumesPending = true;
-            break;
-          }
-        bool MustClose = DirectLDSLoad || MI.isTerminator() || ConsumesPending;
+          if (MI.definesRegister(Reg, &TRI))
+            OverwritesPending = true;
+        }
+        const MachineOperand *PendingAddr =
+            TII.getNamedOperand(*PendingRead, AMDGPU::OpName::addr);
+        assert(PendingAddr && PendingAddr->isReg());
+        // A rewrite of the read address or of EXEC invalidates the pending read
+        // before it can be repaired. Close the window first.
+        const bool OverwritesPendingAddr =
+            MI.modifiesRegister(PendingAddr->getReg(), &TRI);
+        const bool ChangesExec = MI.modifiesRegister(AMDGPU::EXEC, &TRI) ||
+                                 MI.modifiesRegister(AMDGPU::EXEC_LO, &TRI);
+        const bool MustClose = DirectLDSLoad || MI.isTerminator() ||
+                               ConsumesPending || OverwritesPendingAddr ||
+                               ChangesExec;
 
         if (DSOp || MustClose) {
-          if (!DSOp || ConsumesPending) {
+          if (!DSOp || ConsumesPending || OverwritesPendingAddr || ChangesExec) {
             InsertDummyRead(MBB, MI.getIterator(), PendingRead,
                             MI.getDebugLoc());
             Modified = true;
           }
+          RemoveAll(Active, PendingLoads);
+          PendingLoads.clear();
+          PendingRead = nullptr;
+          PendingDefs.clear();
+        } else if (OverwritesPending) {
+          // No consumer can observe the pending result: the instruction rewrites
+          // it without reading it. Drop it instead of repairing over the new
+          // value.
           RemoveAll(Active, PendingLoads);
           PendingLoads.clear();
           PendingRead = nullptr;

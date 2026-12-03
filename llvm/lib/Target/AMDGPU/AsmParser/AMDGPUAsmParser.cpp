@@ -7322,13 +7322,21 @@ void AMDGPUAsmParser::resolveGFX90ADirectLDSHazard(MCStreamer &Out,
                                                     StringRef Reason) {
   assert(GFX90AHasPendingDSRead);
   if (GFX90AHazardPolicy == GFX90ADirectLDSHazardPolicy::Automatic) {
+    // The repaired read must address the same LDS word as the marked read.
+    // Copy its offset and gds flag; a zero offset reads another slot and the
+    // moved value is then wrong.
+    const unsigned PendingOpc = GFX90APendingDSRead.getOpcode();
+    int OffIdx = AMDGPU::getNamedOperandIdx(PendingOpc, AMDGPU::OpName::offset);
+    int GdsIdx = AMDGPU::getNamedOperandIdx(PendingOpc, AMDGPU::OpName::gds);
+    assert(OffIdx >= 0 && GdsIdx >= 0 &&
+           "marked ds_read_b32 must carry offset and gds operands");
     MCInst DummyRead;
     DummyRead.setOpcode(AMDGPU::DS_READ_B32_vi);
     DummyRead.setLoc(Loc);
     DummyRead.addOperand(MCOperand::createReg(GFX90ADummyVGPR));
     DummyRead.addOperand(MCOperand::createReg(GFX90APendingDSReadAddr));
-    DummyRead.addOperand(MCOperand::createImm(0));
-    DummyRead.addOperand(MCOperand::createImm(0));
+    DummyRead.addOperand(GFX90APendingDSRead.getOperand(OffIdx));
+    DummyRead.addOperand(GFX90APendingDSRead.getOperand(GdsIdx));
     Out.emitInstruction(DummyRead, getSTI());
     OpcodeStream.push_back(DummyRead.getOpcode());
 

@@ -116,6 +116,20 @@ v_mov_b32_e32 v29, 0
 ds_read_b32 v30, v31
 .Lafter_pending_read:
 
+// The repaired read keeps the marked read's offset. A nonzero offset must
+// appear on both reads, or the moved value comes from another LDS word.
+// ASM: ds_read_b32 v34, v35 offset:4
+// ASM-NEXT: ds_read_b32 v24, v35 offset:4
+// ASM-NEXT: v_mov_b32_e32 v34, v24
+// ASM-NEXT: v_add_u32_e32 v36, v34, v34
+// DIS: ds_read_b32 v34, v35 offset:4
+// DIS-NEXT: ds_read_b32 v24, v35 offset:4
+// DIS-NEXT: v_mov_b32_e32 v34, v24
+// DIS-NEXT: v_add_u32_e32 v36, v34, v34
+.amdgpu_gfx90a_direct_lds_read v24
+ds_read_b32 v34, v35 offset:4
+v_add_u32_e32 v36, v34, v34
+
 // End of input also closes a pending read.
 // ASM: ds_read_b32 v32, v33
 // ASM-NEXT: ds_read_b32 v24, v33
