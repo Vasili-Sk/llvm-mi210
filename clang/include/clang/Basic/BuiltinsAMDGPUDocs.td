@@ -95,6 +95,23 @@ policy. The load takes (pointer, policy) and returns unsigned int. The store
 takes (pointer, unsigned_bits, policy). Policy must be an integer constant:
 0 = none, 1 = GLC, 2 = SLC, 3 = GLC|SLC. Other bits are not supported.
 
+The compiler predefines ``__AMDCACHE(l1,l2)`` for gfx90a device C, C++, and HIP
+code. No include is needed. Select ``L1_NORMAL`` or ``L1_NO_REUSE`` first, then
+``L2_NORMAL`` or ``L2_STREAM``. These combinations yield 0, 1, 2, and 3.
+The bare selector tokens are not predefined macros. For example::
+
+  unsigned bits = __builtin_amdgcn_global_load_cache_b32(
+      src, __AMDCACHE(L1_NORMAL, L2_STREAM));
+  __builtin_amdgcn_global_store_cache_b32(
+      dst, bits, __AMDCACHE(L1_NO_REUSE, L2_NORMAL));
+
+``L1_NO_REUSE`` requests GLC for non-atomic VMEM loads and stores. Loads miss
+L1 and fetch from L2. Stores keep write combining enabled, but the combined
+line does not remain in L1. ``L2_STREAM`` requests documented L2 streaming
+policy, not bypass or an HBM guarantee. These names do not describe RMW atomic
+GLC return selection or imply SMEM SLC support. The macro is absent for other
+architectures and HIP host compilation. Numeric policies remain supported.
+
 The pointer must use address space 0 or 1. Pointers to object storage passed as
 ``void *`` are also accepted. An address-space-0 pointer must point to global
 memory. The access requires four-byte alignment and four accessible

@@ -308,6 +308,16 @@ void AMDGPUTargetInfo::getTargetDefines(const LangOptions &Opts,
   Builder.defineMacro(Twine("__") + Twine(CanonName) + Twine("__"));
   // Emit macros for gfx family e.g. gfx906 -> __GFX9__, gfx1030 -> __GFX10___
   if (getTriple().isAMDGCN() && !IsHIPHost) {
+    if (GPUKind == llvm::AMDGPU::GK_GFX90A) {
+      // Keep the selector tokens out of the unreserved macro namespace.
+      Builder.defineMacro("__AMDCACHE_L1_L1_NORMAL__", "0");
+      Builder.defineMacro("__AMDCACHE_L1_L1_NO_REUSE__", "1");
+      Builder.defineMacro("__AMDCACHE_L2_L2_NORMAL__", "0");
+      Builder.defineMacro("__AMDCACHE_L2_L2_STREAM__", "2");
+      Builder.defineMacro("__AMDCACHE(l1,l2)",
+                          "((__AMDCACHE_L1_ ## l1 ## __) | "
+                          "(__AMDCACHE_L2_ ## l2 ## __))");
+    }
     assert(StringRef(CanonName).starts_with("gfx") &&
            "Invalid amdgcn canonical name");
     StringRef CanonFamilyName = getArchFamilyNameAMDGCN(GPUKind);

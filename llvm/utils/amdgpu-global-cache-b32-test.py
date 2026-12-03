@@ -55,11 +55,14 @@ def main():
     for divergent in (False, True):
         for policy in range(4):
             name = f'cache_{"d" if divergent else "u"}_{policy}'
+            l1 = 'L1_NO_REUSE' if policy & 1 else 'L1_NORMAL'
+            l2 = 'L2_STREAM' if policy & 2 else 'L2_NORMAL'
+            named_policy = f'__AMDCACHE({l1}, {l2})'
             source += f'''extern "C" __attribute__((global))
 void {name}(unsigned *out, const unsigned *in) {{
   unsigned i = {"__builtin_amdgcn_workitem_id_x()" if divergent else "0"};
-  unsigned bits = __builtin_amdgcn_global_load_cache_b32((const void *)(in + i), {policy});
-  __builtin_amdgcn_global_store_cache_b32((void *)(out + i), bits, {policy});
+  unsigned bits = __builtin_amdgcn_global_load_cache_b32((const void *)(in + i), {named_policy});
+  __builtin_amdgcn_global_store_cache_b32((void *)(out + i), bits, {named_policy});
 }}
 '''
     (w / 'kernels.hip').write_text(source)

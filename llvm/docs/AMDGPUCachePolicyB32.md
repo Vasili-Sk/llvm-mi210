@@ -7,7 +7,7 @@ unsigned __builtin_amdgcn_global_load_cache_b32(pointer, constant_policy);
 void __builtin_amdgcn_global_store_cache_b32(pointer, unsigned_bits, constant_policy);
 ```
 
-These checked builtins support C and HIP device code on `gfx90a` only.
+These checked builtins support C, C++, and HIP device code on `gfx90a` only.
 The pointer must point to object storage in address space 0 or 1.
 The interface also accepts storage pointers passed as `void *` or `const void *`.
 This does not make `void` an object type.
@@ -32,12 +32,42 @@ Stores reject const pointees.
 Both operations reject volatile and atomic pointees before implicit conversions.
 Use a bit-preserving conversion for signed or float wrappers.
 
-| Policy | Exact fields |
-|---|---|
-| 0 | None |
-| 1 | GLC |
-| 2 | SLC |
-| 3 | GLC and SLC |
+### Named cache policy
+
+The compiler predefines the function-like macro `__AMDCACHE(l1,l2)`.
+No include is needed in `gfx90a` device C, C++, or HIP code.
+The macro is absent for other architectures and HIP host compilation.
+Pass the selector tokens exactly as shown below.
+The compiler does not define bare `L1_NORMAL`, `L1_NO_REUSE`, `L2_NORMAL`, or
+`L2_STREAM` macros.
+
+| Policy expression | Value | Exact fields |
+|---|---|---|
+| `__AMDCACHE(L1_NORMAL, L2_NORMAL)` | 0 | None |
+| `__AMDCACHE(L1_NO_REUSE, L2_NORMAL)` | 1 | GLC |
+| `__AMDCACHE(L1_NORMAL, L2_STREAM)` | 2 | SLC |
+| `__AMDCACHE(L1_NO_REUSE, L2_STREAM)` | 3 | GLC and SLC |
+
+Each expansion is an integer constant expression.
+Existing numeric policies remain supported.
+Unknown or swapped selector tokens produce invalid C/C++ policy expressions.
+
+These names describe non-atomic VMEM loads and stores on `gfx90a` only.
+`L1_NO_REUSE` requests GLC.
+For loads, GLC makes the access miss L1 and fetch from L2.
+For stores, write combining remains enabled, but the combined line does not
+remain in L1.
+`L2_STREAM` requests the documented SLC L2 streaming policy.
+It does not promise bypass, disabled L2, or an HBM transaction per access.
+The names do not describe RMW atomics, where GLC selects the return value.
+They do not imply SMEM support for SLC.
+
+```c
+unsigned bits = __builtin_amdgcn_global_load_cache_b32(
+    src, __AMDCACHE(L1_NORMAL, L2_STREAM));
+__builtin_amdgcn_global_store_cache_b32(
+    dst, bits, __AMDCACHE(L1_NO_REUSE, L2_NORMAL));
+```
 
 The policy must be an integer constant expression.
 The compiler rejects all other bits, including DLC, SCC, and software bits.
@@ -80,15 +110,19 @@ No changes to ordinary memory operations or atomics are required.
 ## Test evidence
 
 Source base before this change: `787c45052394e4ddc5a1f2262c317806a5860c3b`.
-Released code revision: `a2805bdd8f27de3d51de144429b4e51d732dd5d0`.
+Prior released code revision: `a2805bdd8f27de3d51de144429b4e51d732dd5d0`.
 Released tools: `~/mi210_work/compiler/bin`.
 The source build is `~/scratch/cache-policy-implementation/build`; it is disposable.
 `~/mi210_work/compiler/BUILD-INFO.txt` lists the staged tools and checksums.
 Other tools remain from the prior release. This task did not rebuild every installed helper.
-The retained `lib/clang/24` resource files match the candidate byte for byte.
+The retained `lib/clang/24` resource files matched the prior candidate byte for byte.
+The named-macro extension is a new candidate at
+`~/scratch/cache-policy-implementation/build/bin`.
+It has not been installed into the released tools.
+The prior release does not predefine `__AMDCACHE`.
 
-- Ten new lit files pass. They cover C, HIP, templates, diagnostics, both selectors, MMOs after memory legalization, both register-bank paths, direct IR/bitcode rejection, dead loads, alias dependencies, and distinct policies.
-- The new harness passes 128 object-word checks. It covers all four policies, uniform/divergent addresses, O0/O2/O3, and real linker LTO. It tests both selectors. GlobalISel fallback is disabled.
+- Thirteen new lit files pass. They cover C, HIP, templates, diagnostics, both selectors, MMOs after memory legalization, both register-bank paths, direct IR/bitcode rejection, dead loads, alias dependencies, and distinct policies.
+- The new harness uses all four named policy expressions for device source and passes 128 object-word checks. It covers all four policies, uniform/divergent addresses, O0/O2/O3, and real linker LTO. It tests both selectors. GlobalISel fallback is disabled.
 - The harness passes 40 invalid-policy checks. Each backend rejects five invalid values for each operation through both IR and bitcode.
 - GPU correctness passes 32 kernel launches on `AMD Instinct MI210 (gfx90a:sramecc+:xnack-)`. This includes eight kernels per image for SelectionDAG, strict GlobalISel, and both LTO paths. The tests check raw values and the four-byte access range.
 - Seven related existing lit files pass.
@@ -110,6 +144,14 @@ Installed tool files then matched that build by SHA-256 or symlink target.
 The installed tools passed the 128 encoding checks, 40 policy rejections,
 32 GPU launches, and 60 old-interface encoding checks again.
 `toolchain-build.sh --verify-only` also passed after staging.
+
+The named-macro candidate passes the thirteen new and seven related lit files.
+It passes the 128 encoding checks, 40 invalid-policy checks, and 32 GPU launches
+with macro-generated images. Three new lit files check macro availability,
+integer constant expressions, namespace isolation, bad selector tokens, and
+C/C++/HIP builtin calls. Two existing AMDGPU preprocessing files also pass.
+The backend is unchanged.
+The prior independent approval does not cover this naming extension.
 
 The full old strict-GlobalISel baseline still has the previously recorded unrelated
 `lds_base_0` failure in `AMDGPURegBankLegalizeHelper.cpp:2346`.
@@ -135,7 +177,8 @@ cmake -S llvm -B "$W/build" -G Ninja \
   -DLLVM_PARALLEL_LINK_JOBS=1 -DLLVM_USE_LINKER=lld
 ninja -C "$W/build" -j20 clang llc opt llvm-as llvm-dis llvm-objdump \
   llvm-mc llvm-readelf llvm-link lld llvm-config FileCheck count not split-file
-"$B/llvm-lit" -sv clang/test/CodeGen/amdgpu-global-cache-b32* \
+"$B/llvm-lit" -sv clang/test/Preprocessor/amdgpu-amdcache.c \
+  clang/test/CodeGen/amdgpu-global-cache-b32* \
   clang/test/Sema/amdgpu-global-cache-b32*.c \
   clang/test/SemaCXX/amdgpu-global-cache-b32-type-query.cpp \
   llvm/test/CodeGen/AMDGPU/global-cache-b32*.ll \
@@ -155,11 +198,15 @@ python3 llvm/utils/amdgpu-global-cache-b32-test.py \
   llvm/test/CodeGen/AMDGPU/global-load-saddr-to-vaddr.ll \
   llvm/test/CodeGen/AMDGPU/merge-global-load-store.mir \
   llvm/test/CodeGen/AMDGPU/gfx90a-as8-global-load-lds-x4{,-invalid}.ll
+"$B/llvm-lit" -sv clang/test/Preprocessor/init-amdgpu.c \
+  clang/test/Preprocessor/amdgpu-subarch-cc1-target-cpu.cl
 python3 llvm/utils/amdgpu-cache-policy-probe.py \
   --bin "$B" --scratch "$W/old-interface-baseline"
 ```
 
-To check the installed release instead of a source build:
+After independent review and manager staging, use these commands to check the
+installed naming extension. The current prior release cannot run the updated
+macro-based probe. Its recorded checks above used the numeric-policy probe.
 
 ```bash
 source ~/scratch/env.sh cache-policy-release
