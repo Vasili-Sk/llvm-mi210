@@ -1798,6 +1798,10 @@ bool AsmParser::parseStatement(ParseStatementInfo &Info,
   DirectiveKind DirKind = (DirKindIt == DirectiveKindMap.end())
                               ? DK_NO_DIRECTIVE
                               : DirKindIt->getValue();
+  // A conditional expression can observe the location, and a target parser can
+  // hold instructions that move it. Flush that work before the expression runs.
+  if (DirKind != DK_NO_DIRECTIVE)
+    getTargetParser().flushPendingInstructions(getStreamer());
   switch (DirKind) {
   default:
     break;
@@ -1902,6 +1906,8 @@ bool AsmParser::parseStatement(ParseStatementInfo &Info,
     if (discardLTOSymbol(IDVal))
       return false;
 
+    // A label must not be separated from work that moves the location.
+    getTargetParser().flushPendingInstructions(getStreamer());
     getTargetParser().doBeforeLabelEmit(Sym, IDLoc);
 
     // Emit the label.
@@ -1922,6 +1928,8 @@ bool AsmParser::parseStatement(ParseStatementInfo &Info,
   // Check for an assignment statement.
   //   ::= identifier '='
   if (Lexer.is(AsmToken::Equal) && getTargetParser().equalIsAsmAssignment()) {
+    // The assignment can observe the location.
+    getTargetParser().flushPendingInstructions(getStreamer());
     Lex();
     return parseAssignment(IDVal, AssignmentKind::Equal);
   }

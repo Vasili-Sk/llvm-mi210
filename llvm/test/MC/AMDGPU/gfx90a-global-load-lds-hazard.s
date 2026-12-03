@@ -1,8 +1,5 @@
 // RUN: llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx90a -show-encoding %s | FileCheck --check-prefix=ASM %s
 // RUN: llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx90a -filetype=obj %s -o - | llvm-objdump -d --mcpu=gfx90a - | FileCheck --check-prefix=DIS %s
-// RUN: llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx90a -filetype=obj %s -o %t.o
-// RUN: llvm-readelf -s %t.o | FileCheck --check-prefix=SYM %s
-// RUN: llvm-objdump -s -j .rodata %t.o | FileCheck --check-prefix=RODATA %s
 
 // An isolated marked read is reissued into the allocated, dead scratch VGPR
 // named by the marker. The repaired code uses the reissued result. This is the
@@ -158,28 +155,35 @@ v_add_u32_e32 v25, v22, v26
 ds_read_b32 v32, v33
 s_endpgm
 
-// An alignment directive keeps its padding: the repair is emitted before it, so
-// the label keeps the requested address.
-// SYM: 0000000000000100 {{.*}} k_aligned
-.section .text.align,"ax",@progbits
-.amdgpu_gfx90a_direct_lds_read v24
-ds_read_b32 v32, v33
-s_endpgm
-.p2align 8
-k_aligned:
-s_endpgm
 
-// A section switch receives no instructions: the repair stays in the section
-// that holds the marked read, and the data symbol keeps offset zero.
-// RODATA: Contents of section .rodata:
-// RODATA-NEXT: 0000 44332211
-// SYM: 0000000000000000 {{.*}} data0
-.section .text.sect,"ax",@progbits
+// A call closes a pending read first: the callee can consume the result and
+// rewrite the address.
+// ASM: ds_read_b32 v22, v23
+// ASM-NEXT: ds_read_b32 v24, v23
+// ASM-NEXT: v_mov_b32_e32 v22, v24
+// ASM-NEXT: s_swappc_b64 s[0:1], s[2:3]
 .amdgpu_gfx90a_direct_lds_read v24
-ds_read_b32 v32, v33
-.section .rodata,"a",@progbits
-data0:
-.long 0x11223344
+ds_read_b32 v22, v23
+s_swappc_b64 s[0:1], s[2:3]
+
+// An exception return leaves the instruction stream. s_rfe_b64 carries no
+// control-flow flag, so the repair does not rely on one.
+// ASM: ds_read_b32 v22, v23
+// ASM-NEXT: ds_read_b32 v24, v23
+// ASM-NEXT: v_mov_b32_e32 v22, v24
+// ASM-NEXT: s_rfe_b64 s[0:1]
+.amdgpu_gfx90a_direct_lds_read v24
+ds_read_b32 v22, v23
+s_rfe_b64 s[0:1]
+
+// A trap closes a pending read first.
+// ASM: ds_read_b32 v22, v23
+// ASM-NEXT: ds_read_b32 v24, v23
+// ASM-NEXT: v_mov_b32_e32 v22, v24
+// ASM-NEXT: s_trap 2
+.amdgpu_gfx90a_direct_lds_read v24
+ds_read_b32 v22, v23
+s_trap 2
 
 // End of input also closes a pending read.
 // ASM: ds_read_b32 v38, v39

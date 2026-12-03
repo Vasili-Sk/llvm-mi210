@@ -1685,6 +1685,7 @@ public:
                                uint64_t &ErrorInfo,
                                bool MatchingInlineAsm) override;
   bool ParseDirective(AsmToken DirectiveID) override;
+  void flushPendingInstructions(MCStreamer &Out) override;
   void doBeforeLabelEmit(MCSymbol *Symbol, SMLoc IDLoc) override;
   void onEndOfFile() override;
   ParseStatus parseOperand(OperandVector &Operands, StringRef Mnemonic,
@@ -6074,12 +6075,14 @@ bool AMDGPUAsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
                                      Inst.getOperand(I).getReg())))
             ChangesExec = true;
 
-        // A machine instruction reports a tied destination use (an SDWA
-        // dst_unused:UNUSED_PRESERVE move, a fused multiply-add accumulator).
-        // The MC instruction does not. Treat every write to the pending
-        // destination as a read and repair before it.
+        // An SDWA dst_unused:UNUSED_PRESERVE move reads the old destination
+        // and the MC instruction carries no operand for that use. Treat every
+        // write to the pending destination as a read and repair before it.
+        const StringRef InstName = MII.getName(Inst.getOpcode());
         const bool ControlFlowChanges =
-            Desc.isBranch() || Desc.isTerminator() || Desc.isReturn();
+            Desc.isBranch() || Desc.isTerminator() || Desc.isReturn() ||
+            Desc.isCall() || Desc.isTrap() || InstName.starts_with("S_RFE_") ||
+            InstName.starts_with("S_TRAP");
         if (IsDS && !ConsumesPending) {
           // One more DS operation satisfies the hardware rule on its own.
           GFX90AHasPendingDSRead = false;
@@ -7423,15 +7426,17 @@ void AMDGPUAsmParser::onEndOfFile() {
     getTargetStreamer().emitAMDGPUInfo(*InfoData);
 }
 
+void AMDGPUAsmParser::flushPendingInstructions(MCStreamer &Out) {
+  // Anything that is not an instruction can observe or move the location, or
+  // switch the section. Resolve a pending repair first, so the repair cannot
+  // break an explicit alignment, land in another section, or report a stale
+  // location to a conditional expression.
+  if (isGFX90A() && !isGFX940() && GFX90AHasPendingDSRead)
+    resolveGFX90ADirectLDSHazard(Out, getLoc(), "the location is observed");
+}
+
 bool AMDGPUAsmParser::ParseDirective(AsmToken DirectiveID) {
   StringRef IDVal = DirectiveID.getString();
-
-  // A directive can move the output location or switch the section. Resolve a
-  // pending repair before the directive runs, so the repair cannot break an
-  // explicit alignment or land in another section.
-  if (isGFX90A() && !isGFX940() && GFX90AHasPendingDSRead)
-    resolveGFX90ADirectLDSHazard(getStreamer(), DirectiveID.getLoc(),
-                                 "the output location changes");
 
   if (isHsaAbi(getSTI())) {
     if (IDVal == ".amdhsa_kernel")

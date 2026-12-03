@@ -3687,15 +3687,21 @@ bool SIInsertWaitcnts::fixGFX90ADirectLDSReadHazards() {
         const MachineOperand *PendingAddr =
             TII.getNamedOperand(*PendingRead, AMDGPU::OpName::addr);
         assert(PendingAddr && PendingAddr->isReg());
-        // The repair saves the address, but the original read already used the
-        // live register. Close before the rewrite.
         const bool OverwritesPendingAddr =
             MI.modifiesRegister(PendingAddr->getReg(), &TRI);
         const bool ChangesExec = MI.modifiesRegister(AMDGPU::EXEC, &TRI) ||
                                  MI.modifiesRegister(AMDGPU::EXEC_LO, &TRI);
-        const bool NeedsRepair = ConsumesPending || PartialOverwrite ||
-                                 OverwritesPendingAddr || ChangesExec ||
-                                 DirectLDSLoad || MI.isTerminator();
+        // An address rewrite is safe once the repair has saved the address, but
+        // the original read already used the live register. Close first.
+        // A control transfer can consume the result somewhere else, so close
+        // before it too. S_RFE_B64 carries no control-flow flag.
+        const bool ControlTransfer =
+            MI.isBranch() || MI.isTerminator() || MI.isReturn() ||
+            MI.isCall() || MI.getDesc().isTrap() ||
+            MI.getOpcode() == AMDGPU::S_RFE_B64;
+        const bool NeedsRepair =
+            ConsumesPending || PartialOverwrite || OverwritesPendingAddr ||
+            ChangesExec || DirectLDSLoad || ControlTransfer;
 
         if (NeedsRepair) {
           InsertDummyRead(MBB, MI.getIterator(), PendingRead,

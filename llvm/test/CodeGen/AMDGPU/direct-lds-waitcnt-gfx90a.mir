@@ -376,3 +376,80 @@ body: |
     $vgpr3 = V_ADD_U32_e32 $vgpr2, $vgpr4, implicit $exec
     S_ENDPGM 0
 ...
+
+# A call can consume the pending result in the callee and rewrite the address.
+# The repair must run before the call.
+---
+name: call_closes_before
+tracksRegLiveness: true
+body: |
+  ; CHECK-LABEL: name: call_closes_before
+  ; CHECK: $vgpr[[SCRATCH:[0-9]+]] = V_MOV_B32_e32 $vgpr1
+  ; CHECK: $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0
+  ; CHECK-NEXT: $vgpr[[SCRATCH]] = DS_READ_B32_gfx9 $vgpr[[SCRATCH]], 4, 0
+  ; CHECK-NEXT: S_WAITCNT .Lgkmcnt_0
+  ; CHECK-NEXT: $vgpr2 = V_MOV_B32_e32 $vgpr[[SCRATCH]]
+  ; CHECK-NEXT: $sgpr4_sgpr5 = S_SWAPPC_B64 $sgpr2_sgpr3
+  bb.0:
+    liveins: $sgpr0_sgpr1, $sgpr2_sgpr3, $vgpr0, $vgpr1, $vgpr4, $exec
+    GLOBAL_LOAD_LDS_DWORDX4_SADDR $sgpr0_sgpr1, $vgpr0, 0, 0, 0, implicit $m0, implicit $exec :: (load (s128) from `ptr addrspace(1) poison`), (store (s128) into `ptr addrspace(3) poison`)
+    $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0, implicit $exec :: (load (s32) from `ptr addrspace(3) poison` + 4)
+    $sgpr4_sgpr5 = S_SWAPPC_B64 $sgpr2_sgpr3, implicit $exec
+    $vgpr3 = V_ADD_U32_e32 $vgpr2, $vgpr4, implicit $exec
+    S_ENDPGM 0
+...
+
+# An exception return leaves the instruction stream. S_RFE_B64 carries no
+# control-flow flag, so the repair closes the window explicitly.
+---
+name: rfe_closes_before
+tracksRegLiveness: true
+body: |
+  ; CHECK-LABEL: name: rfe_closes_before
+  ; CHECK: $vgpr[[SCRATCH:[0-9]+]] = DS_READ_B32_gfx9 $vgpr[[SCRATCH]], 4, 0
+  ; CHECK-NEXT: S_WAITCNT .Lgkmcnt_0
+  ; CHECK-NEXT: $vgpr2 = V_MOV_B32_e32 $vgpr[[SCRATCH]]
+  ; CHECK-NEXT: S_RFE_B64 $sgpr2_sgpr3
+  bb.0:
+    liveins: $sgpr0_sgpr1, $sgpr2_sgpr3, $vgpr0, $vgpr1, $vgpr4, $exec
+    GLOBAL_LOAD_LDS_DWORDX4_SADDR $sgpr0_sgpr1, $vgpr0, 0, 0, 0, implicit $m0, implicit $exec :: (load (s128) from `ptr addrspace(1) poison`), (store (s128) into `ptr addrspace(3) poison`)
+    $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0, implicit $exec :: (load (s32) from `ptr addrspace(3) poison` + 4)
+    S_RFE_B64 $sgpr2_sgpr3, implicit $exec
+    $vgpr3 = V_ADD_U32_e32 $vgpr2, $vgpr4, implicit $exec
+    S_ENDPGM 0
+...
+
+# A trap handler can observe the hardware state, so the repair runs first.
+---
+name: trap_closes_before
+tracksRegLiveness: true
+body: |
+  ; CHECK-LABEL: name: trap_closes_before
+  ; CHECK: $vgpr[[SCRATCH:[0-9]+]] = DS_READ_B32_gfx9 $vgpr[[SCRATCH]], 4, 0
+  ; CHECK-NEXT: S_WAITCNT .Lgkmcnt_0
+  ; CHECK-NEXT: $vgpr2 = V_MOV_B32_e32 $vgpr[[SCRATCH]]
+  ; CHECK-NEXT: S_TRAP 2
+  bb.0:
+    liveins: $sgpr0_sgpr1, $vgpr0, $vgpr1, $vgpr4, $exec
+    GLOBAL_LOAD_LDS_DWORDX4_SADDR $sgpr0_sgpr1, $vgpr0, 0, 0, 0, implicit $m0, implicit $exec :: (load (s128) from `ptr addrspace(1) poison`), (store (s128) into `ptr addrspace(3) poison`)
+    $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0, implicit $exec :: (load (s32) from `ptr addrspace(3) poison` + 4)
+    S_TRAP 2, implicit $exec
+    $vgpr3 = V_ADD_U32_e32 $vgpr2, $vgpr4, implicit $exec
+    S_ENDPGM 0
+...
+
+# The repaired read keeps the memory properties of the original read.
+---
+name: atomic_read_clone
+tracksRegLiveness: true
+body: |
+  ; CHECK-LABEL: name: atomic_read_clone
+  ; CHECK: $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0, implicit $exec :: (load monotonic (s32)
+  ; CHECK: $vgpr[[SCRATCH:[0-9]+]] = DS_READ_B32_gfx9 $vgpr[[SCRATCH]], 4, 0, implicit $exec :: (load monotonic (s32)
+  bb.0:
+    liveins: $sgpr0_sgpr1, $vgpr0, $vgpr1, $vgpr4, $exec
+    GLOBAL_LOAD_LDS_DWORDX4_SADDR $sgpr0_sgpr1, $vgpr0, 0, 0, 0, implicit $m0, implicit $exec :: (load (s128) from `ptr addrspace(1) poison`), (store (s128) into `ptr addrspace(3) poison`)
+    $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0, implicit $exec :: (load monotonic (s32) from `ptr addrspace(3) poison` + 4)
+    $vgpr3 = V_ADD_U32_e32 $vgpr2, $vgpr4, implicit $exec
+    S_ENDPGM 0
+...
