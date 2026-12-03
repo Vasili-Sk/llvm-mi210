@@ -676,3 +676,86 @@ body: |
     S_ENDPGM 0
     S_ENDPGM 0
 ...
+# MODE.VSKIP can skip the repaired instructions.
+---
+name: vskip_closes_before
+tracksRegLiveness: true
+body: |
+  ; CHECK-LABEL: name: vskip_closes_before
+  ; CHECK: $vgpr[[SCRATCH:[0-9]+]] = V_MOV_B32_e32 $vgpr1
+  ; CHECK: $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0
+  ; CHECK-NEXT: $vgpr[[SCRATCH]] = DS_READ_B32_gfx9 $vgpr[[SCRATCH]], 4, 0
+  ; CHECK-NEXT: S_WAITCNT .Lgkmcnt_0
+  ; CHECK-NEXT: $vgpr2 = V_MOV_B32_e32 $vgpr[[SCRATCH]]
+  ; CHECK-NEXT: S_SETVSKIP $sgpr0, $sgpr1, implicit-def $scc
+  bb.0:
+    liveins: $sgpr0_sgpr1, $sgpr2_sgpr3, $m0, $vgpr0, $vgpr1, $vgpr4, $exec
+    GLOBAL_LOAD_LDS_DWORDX4_SADDR $sgpr0_sgpr1, $vgpr0, 0, 0, 0, implicit $m0, implicit $exec :: (load (s128) from `ptr addrspace(1) poison`), (store (s128) into `ptr addrspace(3) poison`)
+    $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0, implicit $exec :: (load (s32) from `ptr addrspace(3) poison` + 4)
+    S_SETVSKIP $sgpr0, $sgpr1, implicit-def $scc
+    $vgpr3 = V_ADD_U32_e32 $vgpr2, $vgpr4, implicit $exec
+    S_ENDPGM 0
+...
+
+# A mode-register write can change MODE.VSKIP.
+---
+name: setreg_mode_closes_before
+tracksRegLiveness: true
+body: |
+  ; CHECK-LABEL: name: setreg_mode_closes_before
+  ; CHECK: $vgpr[[SCRATCH:[0-9]+]] = V_MOV_B32_e32 $vgpr1
+  ; CHECK: $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0
+  ; CHECK-NEXT: $vgpr[[SCRATCH]] = DS_READ_B32_gfx9 $vgpr[[SCRATCH]], 4, 0
+  ; CHECK-NEXT: S_WAITCNT .Lgkmcnt_0
+  ; CHECK-NEXT: $vgpr2 = V_MOV_B32_e32 $vgpr[[SCRATCH]]
+  ; CHECK-NEXT: S_SETREG_IMM32_B32 2, 2074, implicit-def $mode, implicit $mode
+  bb.0:
+    liveins: $sgpr0_sgpr1, $sgpr2_sgpr3, $m0, $vgpr0, $vgpr1, $vgpr4, $exec
+    GLOBAL_LOAD_LDS_DWORDX4_SADDR $sgpr0_sgpr1, $vgpr0, 0, 0, 0, implicit $m0, implicit $exec :: (load (s128) from `ptr addrspace(1) poison`), (store (s128) into `ptr addrspace(3) poison`)
+    $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0, implicit $exec :: (load (s32) from `ptr addrspace(3) poison` + 4)
+    S_SETREG_IMM32_B32 2, 2074, implicit-def $mode, implicit $mode
+    $vgpr3 = V_ADD_U32_e32 $vgpr2, $vgpr4, implicit $exec
+    S_ENDPGM 0
+...
+
+# A message can stop or save the wave.
+---
+name: sendmsg_closes_before
+tracksRegLiveness: true
+body: |
+  ; CHECK-LABEL: name: sendmsg_closes_before
+  ; CHECK: $vgpr[[SCRATCH:[0-9]+]] = V_MOV_B32_e32 $vgpr1
+  ; CHECK: $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0
+  ; CHECK-NEXT: $vgpr[[SCRATCH]] = DS_READ_B32_gfx9 $vgpr[[SCRATCH]], 4, 0
+  ; CHECK-NEXT: S_WAITCNT .Lgkmcnt_0
+  ; CHECK-NEXT: $vgpr2 = V_MOV_B32_e32 $vgpr[[SCRATCH]]
+  ; CHECK-NEXT: S_SENDMSG 0, implicit $m0, implicit $exec
+  bb.0:
+    liveins: $sgpr0_sgpr1, $sgpr2_sgpr3, $m0, $vgpr0, $vgpr1, $vgpr4, $exec
+    GLOBAL_LOAD_LDS_DWORDX4_SADDR $sgpr0_sgpr1, $vgpr0, 0, 0, 0, implicit $m0, implicit $exec :: (load (s128) from `ptr addrspace(1) poison`), (store (s128) into `ptr addrspace(3) poison`)
+    $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0, implicit $exec :: (load (s32) from `ptr addrspace(3) poison` + 4)
+    S_SENDMSG 0, implicit $m0, implicit $exec
+    $vgpr3 = V_ADD_U32_e32 $vgpr2, $vgpr4, implicit $exec
+    S_ENDPGM 0
+...
+
+# M0 feeds the LDS address clamp of the repaired read.
+---
+name: m0_write_closes_before
+tracksRegLiveness: true
+body: |
+  ; CHECK-LABEL: name: m0_write_closes_before
+  ; CHECK: $vgpr[[SCRATCH:[0-9]+]] = V_MOV_B32_e32 $vgpr1
+  ; CHECK: $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0
+  ; CHECK-NEXT: $vgpr[[SCRATCH]] = DS_READ_B32_gfx9 $vgpr[[SCRATCH]], 4, 0
+  ; CHECK-NEXT: S_WAITCNT .Lgkmcnt_0
+  ; CHECK-NEXT: $vgpr2 = V_MOV_B32_e32 $vgpr[[SCRATCH]]
+  ; CHECK-NEXT: $m0 = S_MOV_B32 0
+  bb.0:
+    liveins: $sgpr0_sgpr1, $sgpr2_sgpr3, $m0, $vgpr0, $vgpr1, $vgpr4, $exec
+    GLOBAL_LOAD_LDS_DWORDX4_SADDR $sgpr0_sgpr1, $vgpr0, 0, 0, 0, implicit $m0, implicit $exec :: (load (s128) from `ptr addrspace(1) poison`), (store (s128) into `ptr addrspace(3) poison`)
+    $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0, implicit $exec :: (load (s32) from `ptr addrspace(3) poison` + 4)
+    $m0 = S_MOV_B32 0
+    $vgpr3 = V_ADD_U32_e32 $vgpr2, $vgpr4, implicit $exec
+    S_ENDPGM 0
+...

@@ -3718,10 +3718,18 @@ bool SIInsertWaitcnts::fixGFX90ADirectLDSReadHazards() {
         const bool WritesLDSThroughFlat =
             TII.isFLAT(MI) && MI.mayStore() &&
             TII.mayAccessLDSThroughFlat(MI, TgSplit);
+        // M0 feeds the LDS address clamp, MODE.VSKIP can skip the repaired
+        // instructions, and a message can stop or save the wave.
+        const bool ChangesMode = TII.modifiesModeRegister(MI) ||
+                                 Opc == AMDGPU::S_SETVSKIP;
+        const bool SendsMessage = Opc == AMDGPU::S_SENDMSG ||
+                                  Opc == AMDGPU::S_SENDMSG_RTN_B32 ||
+                                  Opc == AMDGPU::S_SENDMSG_RTN_B64;
+        const bool WritesM0 = MI.modifiesRegister(AMDGPU::M0, &TRI);
         const bool NeedsRepair =
             ConsumesPending || PartialOverwrite || OverwritesPendingAddr ||
             ChangesExec || DirectLDSLoad || ControlTransfer || Synchronizes ||
-            WritesLDSThroughFlat;
+            WritesLDSThroughFlat || ChangesMode || SendsMessage || WritesM0;
 
         if (NeedsRepair) {
           InsertDummyRead(MBB, MI.getIterator(), PendingRead,

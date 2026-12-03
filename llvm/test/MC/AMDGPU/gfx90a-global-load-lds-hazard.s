@@ -275,6 +275,42 @@ ds_read_b32 v22, v23
 s_sethalt 0
 v_add_u32_e32 v30, v22, v31
 
+// MODE.VSKIP can skip the repaired instructions.
+// ASM: ds_read_b32 v22, v23
+// ASM-NEXT: ds_read_b32 v24, v23
+// ASM-NEXT: v_mov_b32_e32 v22, v24
+// ASM-NEXT: s_setvskip s0, s1
+.amdgpu_gfx90a_direct_lds_read v24
+ds_read_b32 v22, v23
+s_setvskip s0, s1
+
+// A mode-register write can change MODE.VSKIP.
+// ASM: ds_read_b32 v22, v23
+// ASM-NEXT: ds_read_b32 v24, v23
+// ASM-NEXT: v_mov_b32_e32 v22, v24
+// ASM-NEXT: s_setreg_b32
+.amdgpu_gfx90a_direct_lds_read v24
+ds_read_b32 v22, v23
+s_setreg_b32 0x1234, s2
+
+// A message can stop or save the wave.
+// ASM: ds_read_b32 v22, v23
+// ASM-NEXT: ds_read_b32 v24, v23
+// ASM-NEXT: v_mov_b32_e32 v22, v24
+// ASM-NEXT: s_sendmsg sendmsg(0, 0, 0)
+.amdgpu_gfx90a_direct_lds_read v24
+ds_read_b32 v22, v23
+s_sendmsg 0x0
+
+// M0 feeds the LDS address clamp of the repaired read.
+// ASM: ds_read_b32 v22, v23
+// ASM-NEXT: ds_read_b32 v24, v23
+// ASM-NEXT: v_mov_b32_e32 v22, v24
+// ASM-NEXT: s_mov_b32 m0, s3
+.amdgpu_gfx90a_direct_lds_read v24
+ds_read_b32 v22, v23
+s_mov_b32 m0, s3
+
 // End of input also closes a pending read.
 // ASM: ds_read_b32 v38, v39
 // ASM-NEXT: ds_read_b32 v24, v39
