@@ -65,3 +65,20 @@ assigned = . - obs_start
 .else
 .byte 2
 .endif
+
+// An independent conditional expression sees the location after the repair.
+// The .elseif arm is not taken, and the .endif leaves no pending state.
+// SYM: 0000000000000015 {{.*}} if_after
+.section .text.if,"ax",@progbits
+if_start:
+.amdgpu_gfx90a_direct_lds_read v24
+ds_read_b32 v22, v23
+.if (. - if_start) == 20
+.byte 1
+.elseif (. - if_start) == 0
+.byte 2
+.else
+.byte 3
+.endif
+if_after:
+.byte 4

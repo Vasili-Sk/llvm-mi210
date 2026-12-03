@@ -6079,10 +6079,24 @@ bool AMDGPUAsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
         // and the MC instruction carries no operand for that use. Treat every
         // write to the pending destination as a read and repair before it.
         const StringRef InstName = MII.getName(Inst.getOpcode());
+        // Every event below can move the repaired read away from the state of
+        // the original read.
         const bool ControlFlowChanges =
             Desc.isBranch() || Desc.isTerminator() || Desc.isReturn() ||
             Desc.isCall() || Desc.isTrap() || InstName.starts_with("S_RFE_") ||
-            InstName.starts_with("S_TRAP");
+            InstName.starts_with("S_TRAP") ||
+            InstName.starts_with("S_CBRANCH_JOIN") ||
+            InstName.starts_with("S_CBRANCH_G_FORK") ||
+            InstName.starts_with("S_CBRANCH_I_FORK") ||
+            InstName.starts_with("S_SENDMSGHALT") ||
+            (InstName.starts_with("S_SETHALT") && Inst.getNumOperands() != 0 &&
+             Inst.getOperand(0).isImm() && (Inst.getOperand(0).getImm() & 1));
+        // A barrier releases the lanes to other waves.
+        const bool Synchronizes = InstName.starts_with("S_BARRIER");
+        // Text assembly has no memory operand, so a flat store or atomic can
+        // address LDS.
+        const bool WritesLDSThroughFlat =
+            InstName.starts_with("FLAT_") && Desc.mayStore();
         if (IsDS && !ConsumesPending) {
           // One more DS operation satisfies the hardware rule on its own.
           GFX90AHasPendingDSRead = false;
@@ -6090,7 +6104,8 @@ bool AMDGPUAsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
           GFX90APendingDSReadDefs.clear();
         } else if (ConsumesPending || OverwritesPending ||
                    OverwritesPendingAddr || IsDirectLDSLoad || ChangesExec ||
-                   ControlFlowChanges) {
+                   ControlFlowChanges || Synchronizes ||
+                   WritesLDSThroughFlat) {
           StringRef Reason = ConsumesPending ? "its result is consumed"
                              : OverwritesPending
                                  ? "its result is overwritten"
@@ -6099,7 +6114,11 @@ bool AMDGPUAsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
                              : IsDirectLDSLoad
                                  ? "another direct-LDS load is issued"
                              : ControlFlowChanges ? "control flow changes"
-                                                  : "the exec mask changes";
+                             : Synchronizes
+                                 ? "the lanes synchronize"
+                             : WritesLDSThroughFlat
+                                 ? "memory that can address LDS is written"
+                                 : "the exec mask changes";
           resolveGFX90ADirectLDSHazard(Out, IDLoc, Reason);
         }
       }

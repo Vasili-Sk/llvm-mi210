@@ -10,9 +10,11 @@ declare i32 @llvm.amdgcn.workitem.id.x()
 
 ; CHECK-LABEL: read_offset4:
 ; CHECK: global_load_dword v[[ADDR:[0-9]+]], s[{{[0-9]+:[0-9]+}}] lds
-; CHECK: v_mov_b32_e32 v[[SCRATCH:[0-9]+]], v[[ADDR]]
-; CHECK: ds_read_b32 v{{[0-9]+}}, v[[ADDR]] offset:4
-; CHECK: ds_read_b32 v[[SCRATCH]], v[[SCRATCH]] offset:4
+; CHECK-NEXT: v_mov_b32_e32 v[[SCRATCH:[0-9]+]], v[[ADDR]]
+; CHECK-NEXT: s_waitcnt vmcnt(0)
+; CHECK-NEXT: ds_read_b32 v{{[0-9]+}}, v[[ADDR]] offset:4
+; CHECK-NEXT: ds_read_b32 v[[SCRATCH]], v[[SCRATCH]] offset:4
+; CHECK-NEXT: s_waitcnt lgkmcnt(0)
 define amdgpu_kernel void @read_offset4(ptr addrspace(1) %src, ptr addrspace(1) %out) {
   %i = call i32 @llvm.amdgcn.workitem.id.x()
   %g = getelementptr i32, ptr addrspace(1) %src, i32 %i

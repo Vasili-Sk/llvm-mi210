@@ -542,6 +542,35 @@ private:
     DK_END
   };
 
+  /// A conditional directive evaluates an expression that can observe the
+  /// current location.
+  static bool isConditionalDirective(DirectiveKind Kind) {
+    switch (Kind) {
+    case DK_IF:
+    case DK_IFEQ:
+    case DK_IFGE:
+    case DK_IFGT:
+    case DK_IFLE:
+    case DK_IFLT:
+    case DK_IFNE:
+    case DK_IFB:
+    case DK_IFNB:
+    case DK_IFC:
+    case DK_IFNC:
+    case DK_IFEQS:
+    case DK_IFNES:
+    case DK_IFDEF:
+    case DK_IFNDEF:
+    case DK_IFNOTDEF:
+    case DK_ELSEIF:
+    case DK_ELSE:
+    case DK_ENDIF:
+      return true;
+    default:
+      return false;
+    }
+  }
+
   /// Maps directive name --> DirectiveKind enum, for
   /// directives parsed by this class.
   StringMap<DirectiveKind> DirectiveKindMap;
@@ -1800,7 +1829,7 @@ bool AsmParser::parseStatement(ParseStatementInfo &Info,
                               : DirKindIt->getValue();
   // A conditional expression can observe the location, and a target parser can
   // hold instructions that move it. Flush that work before the expression runs.
-  if (DirKind != DK_NO_DIRECTIVE)
+  if (isConditionalDirective(DirKind))
     getTargetParser().flushPendingInstructions(getStreamer());
   switch (DirKind) {
   default:

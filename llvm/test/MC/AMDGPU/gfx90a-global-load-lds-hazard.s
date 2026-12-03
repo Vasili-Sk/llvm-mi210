@@ -185,6 +185,96 @@ s_rfe_b64 s[0:1]
 ds_read_b32 v22, v23
 s_trap 2
 
+// A flat store can change the LDS word before the repaired read runs.
+// ASM: ds_read_b32 v22, v23
+// ASM-NEXT: ds_read_b32 v24, v23
+// ASM-NEXT: v_mov_b32_e32 v22, v24
+// ASM-NEXT: flat_store_dword v[0:1], v2
+.amdgpu_gfx90a_direct_lds_read v24
+ds_read_b32 v22, v23
+flat_store_dword v[0:1], v2
+
+// A flat atomic reads and writes LDS.
+// ASM: ds_read_b32 v22, v23
+// ASM-NEXT: ds_read_b32 v24, v23
+// ASM-NEXT: v_mov_b32_e32 v22, v24
+// ASM-NEXT: flat_atomic_add v5, v[0:1], v2 glc
+.amdgpu_gfx90a_direct_lds_read v24
+ds_read_b32 v22, v23
+flat_atomic_add v5, v[0:1], v2 glc
+
+// A barrier releases the lanes to other waves.
+// ASM: ds_read_b32 v22, v23
+// ASM-NEXT: ds_read_b32 v24, v23
+// ASM-NEXT: v_mov_b32_e32 v22, v24
+// ASM-NEXT: s_barrier
+.amdgpu_gfx90a_direct_lds_read v24
+ds_read_b32 v22, v23
+s_barrier
+
+// A legacy join, a fork and an indirect fork change the program counter.
+// ASM: ds_read_b32 v22, v23
+// ASM-NEXT: ds_read_b32 v24, v23
+// ASM-NEXT: v_mov_b32_e32 v22, v24
+// ASM-NEXT: s_cbranch_join s0
+.amdgpu_gfx90a_direct_lds_read v24
+ds_read_b32 v22, v23
+s_cbranch_join s0
+
+// ASM: ds_read_b32 v22, v23
+// ASM-NEXT: ds_read_b32 v24, v23
+// ASM-NEXT: v_mov_b32_e32 v22, v24
+// ASM-NEXT: s_cbranch_g_fork s[0:1], s[2:3]
+.amdgpu_gfx90a_direct_lds_read v24
+ds_read_b32 v22, v23
+s_cbranch_g_fork s[0:1], s[2:3]
+
+// ASM: ds_read_b32 v22, v23
+// ASM-NEXT: ds_read_b32 v24, v23
+// ASM-NEXT: v_mov_b32_e32 v22, v24
+// ASM-NEXT: s_cbranch_i_fork s[0:1], 4660
+.amdgpu_gfx90a_direct_lds_read v24
+ds_read_b32 v22, v23
+s_cbranch_i_fork s[0:1], 0x1234
+
+// An exception return with restore leaves the instruction stream.
+// ASM: ds_read_b32 v22, v23
+// ASM-NEXT: ds_read_b32 v24, v23
+// ASM-NEXT: v_mov_b32_e32 v22, v24
+// ASM-NEXT: s_rfe_restore_b64 s[0:1], s2
+.amdgpu_gfx90a_direct_lds_read v24
+ds_read_b32 v22, v23
+s_rfe_restore_b64 s[0:1], s2
+
+// A message that halts the wave lets another observer see the state.
+// ASM: ds_read_b32 v22, v23
+// ASM-NEXT: ds_read_b32 v24, v23
+// ASM-NEXT: v_mov_b32_e32 v22, v24
+// ASM-NEXT: s_sendmsghalt
+.amdgpu_gfx90a_direct_lds_read v24
+ds_read_b32 v22, v23
+s_sendmsghalt sendmsg(0)
+
+// S_SETHALT with the halt bit set stops the wave.
+// ASM: ds_read_b32 v22, v23
+// ASM-NEXT: ds_read_b32 v24, v23
+// ASM-NEXT: v_mov_b32_e32 v22, v24
+// ASM-NEXT: s_sethalt 1
+.amdgpu_gfx90a_direct_lds_read v24
+ds_read_b32 v22, v23
+s_sethalt 1
+
+// S_SETHALT with the halt bit clear does not stop the wave, so the repair
+// stays at the consumer.
+// ASM: ds_read_b32 v22, v23
+// ASM-NEXT: s_sethalt 0
+// ASM-NEXT: ds_read_b32 v24, v23
+// ASM-NEXT: v_mov_b32_e32 v22, v24
+.amdgpu_gfx90a_direct_lds_read v24
+ds_read_b32 v22, v23
+s_sethalt 0
+v_add_u32_e32 v30, v22, v31
+
 // End of input also closes a pending read.
 // ASM: ds_read_b32 v38, v39
 // ASM-NEXT: ds_read_b32 v24, v39

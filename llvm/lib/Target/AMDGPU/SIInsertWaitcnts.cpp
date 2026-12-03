@@ -3581,6 +3581,9 @@ bool SIInsertWaitcnts::fixGFX90ADirectLDSReadHazards() {
     }
   } while (Changed);
 
+    const bool TgSplit = ST.hasTgSplitSupport() &&
+                       AMDGPU::isTgSplitEnabled(MF.getFunction());
+
   MCRegister HazardScratchVGPR;
   auto GetHazardScratchVGPR = [&]() {
     if (!HazardScratchVGPR)
@@ -3693,15 +3696,32 @@ bool SIInsertWaitcnts::fixGFX90ADirectLDSReadHazards() {
                                  MI.modifiesRegister(AMDGPU::EXEC_LO, &TRI);
         // An address rewrite is safe once the repair has saved the address, but
         // the original read already used the live register. Close first.
-        // A control transfer can consume the result somewhere else, so close
-        // before it too. S_RFE_B64 carries no control-flow flag.
+        //
+        // Every event below can move the repaired read away from the state of
+        // the original read: control leaves the instruction stream, the lanes
+        // synchronize or become opaque, or LDS is written before the repair.
+        const unsigned Opc = MI.getOpcode();
         const bool ControlTransfer =
             MI.isBranch() || MI.isTerminator() || MI.isReturn() ||
-            MI.isCall() || MI.getDesc().isTrap() ||
-            MI.getOpcode() == AMDGPU::S_RFE_B64;
+            MI.isCall() || MI.getDesc().isTrap() || Opc == AMDGPU::S_RFE_B64 ||
+            Opc == AMDGPU::S_RFE_RESTORE_B64 ||
+            Opc == AMDGPU::S_CBRANCH_JOIN ||
+            Opc == AMDGPU::S_CBRANCH_G_FORK ||
+            Opc == AMDGPU::S_CBRANCH_I_FORK || Opc == AMDGPU::S_SENDMSGHALT ||
+            (Opc == AMDGPU::S_SETHALT && MI.getOperand(0).getImm() & 1);
+        // A barrier releases the lanes to other waves, and the contents of an
+        // inline assembly block are unknown.
+        const bool Synchronizes = TII.isBarrier(Opc) || MI.isInlineAsm();
+        // A store can change the LDS word before the repaired read runs. The
+        // machine instruction reports the address space; a flat store without
+        // a memory operand is treated as an LDS access.
+        const bool WritesLDSThroughFlat =
+            TII.isFLAT(MI) && MI.mayStore() &&
+            TII.mayAccessLDSThroughFlat(MI, TgSplit);
         const bool NeedsRepair =
             ConsumesPending || PartialOverwrite || OverwritesPendingAddr ||
-            ChangesExec || DirectLDSLoad || ControlTransfer;
+            ChangesExec || DirectLDSLoad || ControlTransfer || Synchronizes ||
+            WritesLDSThroughFlat;
 
         if (NeedsRepair) {
           InsertDummyRead(MBB, MI.getIterator(), PendingRead,
