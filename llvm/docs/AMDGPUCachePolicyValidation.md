@@ -77,6 +77,15 @@ The manual's SMEM NV field is not a supported auxiliary option.
   SelectionDAG and strict GlobalISel both pass. Fallback is disabled.
 - The unchanged b32 runtime also passes 32 launches, including both LTO paths.
 
+Independent review of `96450c92eb7225ac86e863f8662b68d8f9bcbd0b` returned
+PASS for phase-1 policy validation only. It repeated all 69 lit files, 2352
+existing-family object checks, 840 rejections, and the b32 and revised probes.
+It ran the 60-case existing-family and 32-case b32 GPU groups twice: 184
+successful launches with no crash or guard mismatch. Additional review probes
+confirmed real LTO rejection, subarchitecture-only target checks, and unchanged
+representative behavior on other GPUs. These results do not approve every
+AS7 source form, ordinary C LDS readback, or SCC hardware behavior.
+
 Runtime device: `AMD Instinct MI210 (gfx90a:sramecc+:xnack-)`.
 The runtime reports `hipDeviceAttributeImageSupport=1`.
 Each of these final selector runs reports:
@@ -133,6 +142,18 @@ gfx90a load to LDS does not support address space 9
 No strided-pointer lowering or new public interface was added.
 AS7 remains supported. Its buffer wrapper preserves auxiliary SWZ.
 GLOBAL and FLAT wrapper sources still reject SWZ.
+
+A non-inreg C++ AS7 parameter route also fails strict GlobalISel in both the
+released compiler and the phase-1 candidate. The retained source is
+`llvm/test/CodeGen/AMDGPU/Inputs/cache-policy-as7-parameter.cpp`.
+At O0 and O2, both tool versions exit 134 at
+`AMDGPURegBankLegalizeHelper.cpp:2346`, with the assertion
+`RB == getRegBankFromID(MethodIDs[i])`.
+The executed AS7 kernels construct their resource inside the kernel instead.
+That passing route does not prove that all AS7 C++ parameter/ABI forms work.
+The manager accepted this unchanged failure as a phase-1 boundary, not a
+validation regression or a working source interface. It must be fixed and
+GPU-tested before that parameter route is used for new public support.
 
 A normal C LDS readback also fails in the released compiler and the candidate.
 The retained harness can reproduce it with `--c-lds-readback`.
@@ -202,6 +223,29 @@ To compare MIR, use `llc -mcpu=gfx90a -stop-after=finalize-isel` on its
 To reproduce the old full strict-GI failure, emit optimized IR from the revised
 probe's generated `cache-policy-probe.c`. Compile it with
 `llc -mcpu=gfx90a -global-isel -global-isel-abort=1` and core dumps disabled.
+
+To reproduce the inherited C++ AS7 parameter boundary:
+
+```bash
+source ~/scratch/env.sh cache-validation-as7-boundary
+ulimit -c 0
+B=$HOME/scratch/cache-policy-implementation/build/bin
+R=$HOME/mi210_work/compiler/bin
+W=$HOME/scratch/cache-validation-as7-boundary
+for O in 0 2; do
+  "$B/clang" -cc1 -triple amdgcn-amd-amdhsa -target-cpu gfx90a \
+    -x c++ -O"$O" -emit-llvm \
+    llvm/test/CodeGen/AMDGPU/Inputs/cache-policy-as7-parameter.cpp \
+    -o "$W/as7-O$O.ll"
+  for T in "$B/llc" "$R/llc"; do
+    "$T" -mcpu=gfx90a -global-isel -global-isel-abort=1 \
+      "$W/as7-O$O.ll" -o /dev/null
+  done
+done
+```
+
+The `llc` commands above are expected failures. They do not execute a GPU kernel.
+The released comparison at review time was `cbebd5fc298443a9497046c973f41bc3c028bb71`.
 
 The additional 40 related lit files use this command:
 
