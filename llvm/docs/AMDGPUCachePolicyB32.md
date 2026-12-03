@@ -6,8 +6,8 @@ The b32 public type and four-byte access remain unchanged.
 
 Current existing-family validation is recorded in
 [AMDGPUCachePolicyValidation.md](AMDGPUCachePolicyValidation.md).
-It replaces the old silent-drop expectations below.
-The old release results below remain historical evidence.
+It replaces the old silent-drop behavior.
+The b32 checks below remain a regression subset of the current release.
 
 ## Public interface
 
@@ -121,7 +121,7 @@ No changes to ordinary memory operations or atomics are required.
 ## Test evidence
 
 Source base before this change: `787c45052394e4ddc5a1f2262c317806a5860c3b`.
-Released code revision: `cbebd5fc298443a9497046c973f41bc3c028bb71`.
+Released code revision: `e6d7054e913a61d88d1777c4cf1ad8e869811dae`.
 Released tools: `~/mi210_work/compiler/bin`.
 The installed compiler includes `__AMDCACHE`.
 The source build is `~/scratch/cache-policy-implementation/build`; it is disposable.
@@ -134,7 +134,7 @@ The retained `lib/clang/24` resource files match the release build byte for byte
 - The harness passes 40 invalid-policy checks. Each backend rejects five invalid values for each operation through both IR and bitcode.
 - GPU correctness passes 32 kernel launches on `AMD Instinct MI210 (gfx90a:sramecc+:xnack-)`. This includes eight kernels per image for SelectionDAG, strict GlobalISel, and both LTO paths. The tests check raw values and the four-byte access range.
 - Nine existing lit files pass: seven related API/backend files and two AMDGPU preprocessing files. The total is 22 passing lit files.
-- The old-interface probe passes its 60 SelectionDAG encoding checks. It retains its known SMEM SLC/SCC loss, unsupported raw-DLC loss, and uniform non-temporal limitation. It does not test the new API.
+- The revised old-interface probe passes 53 positive encoding checks and three source rejection checks. Unsupported scalar SLC/SCC and raw-buffer DLC now produce diagnostics. The uniform non-temporal limitation remains. This probe does not test the new API.
 
 The frontend review fixes also pass namespace-scope load/store `decltype` tests.
 These include dependent and nondependent templates in C++ and HIP.
@@ -156,7 +156,9 @@ The manager refreshed the release revision stamp without changing source code.
 The release build passed all 22 focused lit files again.
 Installed tool files matched that build by SHA-256 or symlink target.
 The installed tools passed the macro-based 128 encoding checks, 40 policy
-rejections, 32 GPU launches, and 60 old-interface encoding checks again.
+rejections, and 32 b32 GPU launches again. The installed revised probe passed
+53 positive checks and three source rejections. The full current release group
+is recorded in [AMDGPUCachePolicyWidths.md](AMDGPUCachePolicyWidths.md).
 `toolchain-build.sh --verify-only` also passed after staging.
 
 The full old strict-GlobalISel baseline still has the previously recorded unrelated

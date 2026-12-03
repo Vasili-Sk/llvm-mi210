@@ -7,18 +7,22 @@ The old release results below remain historical evidence.
 
 ## 1. Scope and decision
 
-This is the approved implementation plan. The fixed b32 interface is now implemented.
-See [AMDGPUCachePolicyB32.md](AMDGPUCachePolicyB32.md) for the API and test evidence.
+This is the approved initial implementation plan.
+The installed release now includes existing-family validation and exact GLOBAL
+load/store interfaces at 8, 16, 32, 64, 96, and 128 bits.
+See [AMDGPUCachePolicyWidths.md](AMDGPUCachePolicyWidths.md) for the current API,
+independent review, and GPU release checks. The initial b32 contract remains in
+[AMDGPUCachePolicyB32.md](AMDGPUCachePolicyB32.md).
 
 Target: MI210, `gfx90a` only.
 Source base: `e1d0ff2803b174d23fd4ebd11e72a815eac1e4b6`.
 Released tools: `/home/vasilisk/mi210_work/compiler/bin`.
 
-The compiler already exposes policy operands for buffer, image, and direct-to-LDS operations. The missing interface is independent GLC/SLC selection for plain global pointer loads and stores.
+The compiler already exposed policy operands for buffer, image, and direct-to-LDS operations. The initial gap was independent GLC/SLC selection for plain global pointer loads and stores. The installed GLOBAL interfaces now cover that gap at the native widths.
 
 Build one explicit global pointer load/store mechanism first. Do not make buffer-wrapper changes a prerequisite. Do not add a pragma, attribute, compiler flag, or metadata consumer in the first release.
 
-The smallest release has two fixed 32-bit builtins. It accepts normal C/HIP pointers with a documented global-memory precondition. It emits global instructions with exact GLC/SLC bits. Keep other widths and memory semantics separate.
+The first release had two fixed 32-bit builtins. The native-width extension is now installed. Both accept normal C/HIP pointers with a documented global-memory precondition and emit exact GLC/SLC bits. Other memory semantics remain separate work.
 
 ## 2. Hardware fields and support boundary
 

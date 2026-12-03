@@ -6,9 +6,14 @@ This is phase 2. It extends the exact b32 GLOBAL pointer API.
 Source base: `d6fe5a5df127302ef96d42b1c6aec4d4683c8b8f`.
 The [b32 contract](AMDGPUCachePolicyB32.md) still applies.
 The [phase-1 validation boundaries](AMDGPUCachePolicyValidation.md) still apply.
-Released tools, resource files, `BUILD-INFO.txt`, and `AGENTS.md` do not change.
-Candidate tools remain in `~/scratch/cache-policy-implementation/build/bin`.
-Scratch and logs are in `~/scratch/cache-policy-widths`.
+Released code revision: `e6d7054e913a61d88d1777c4cf1ad8e869811dae`.
+Installed tools are in `~/mi210_work/compiler/bin`.
+`~/mi210_work/compiler/BUILD-INFO.txt` records the staged subset and checksums.
+The retained Clang resource files match the reviewed build byte for byte.
+The source build in `~/scratch/cache-policy-implementation/build` is disposable.
+Worker scratch is `~/scratch/cache-policy-widths`.
+Installed-release checks use `~/scratch/cache-policy-final-release`.
+No `AGENTS.md` file changed.
 
 ## Public types and access range
 
@@ -182,6 +187,23 @@ No payload or output guard differs from the expected bytes.
 No full LLVM/Clang suite or performance result is claimed.
 The inherited LDS and AS7/AS9 limits remain outside this GLOBAL-p64 phase.
 
+## Independent review and installed release
+
+Independent review returned PASS for phase-1 validation and phase-2 widths.
+It repeated all 76 focused lit files and the documented CPU harnesses.
+All 732 launches in the mandatory GPU group passed on MI210.
+Additional review cases checked adjacent 12-byte records, padded vector locals,
+noinline vector arguments/results, component changes, and direct-IR subword
+carriers. No release blocker remained.
+
+The manager installed the reviewed tools and verified their file hashes or
+symlink targets against the candidate. The installed tools repeated all width,
+b32, existing-family, and baseline CPU checks. They generated fresh GPU images.
+All 732 installed-release launches passed: 640 width, 32 b32, and 60 existing-family
+launches. Values, promotion, guards, and synchronization all passed.
+`toolchain-build.sh --verify-only` also passed. This does not fix the inherited
+LDS/AS7/AS9 boundaries or establish SCC hardware effects.
+
 ## Reproduction
 
 Run from the source root. Keep scratch outside every Git repository.
@@ -211,6 +233,12 @@ done
 ~/mi210_lock "$W/runtime/runtime" "$W/runtime/kernels-dag.hsaco"
 ~/mi210_lock "$W/runtime/runtime" "$W/runtime/kernels-gi.hsaco"
 ```
+
+For installed-tool harness checks, use
+`B=$HOME/mi210_work/compiler/bin` and
+`W=$HOME/scratch/cache-policy-final-release`, then run the Python and GPU
+commands above. Omit the source build command. Keep the source-build `B` for
+lit: its generated site configuration selects the reviewed build.
 
 Run the 76 focused lit files with these source-named groups:
 

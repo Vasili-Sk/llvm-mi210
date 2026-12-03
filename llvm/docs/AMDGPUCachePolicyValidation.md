@@ -5,9 +5,14 @@
 This is phase 1. It adds no public operation or policy operand.
 Source base: `a4596bfbb7fdd3b3e02596ef0f30490458dbfafe`.
 The fixed b32 API and `__AMDCACHE` remain unchanged.
-The released `../bin`, `../lib`, and `BUILD-INFO.txt` remain unchanged.
-Candidate tools: `~/scratch/cache-policy-implementation/build/bin`.
-Scratch and logs: `~/scratch/cache-validation-implementation`.
+Installed code revision: `e6d7054e913a61d88d1777c4cf1ad8e869811dae`.
+`~/mi210_work/compiler/bin` includes this validation and phase-2 native widths.
+See [AMDGPUCachePolicyWidths.md](AMDGPUCachePolicyWidths.md) for the release checks.
+`~/mi210_work/compiler/BUILD-INFO.txt` lists the staged tools and hashes.
+The Clang resource files are unchanged and match the reviewed build.
+Source-build tools: `~/scratch/cache-policy-implementation/build/bin`.
+Worker scratch: `~/scratch/cache-validation-implementation`.
+Installed-release checks: `~/scratch/cache-policy-final-release`.
 
 Sema rejects invalid constant policies before CodeGen emits an intrinsic.
 One target-lowering checker runs before either selector removes auxiliary bits.
