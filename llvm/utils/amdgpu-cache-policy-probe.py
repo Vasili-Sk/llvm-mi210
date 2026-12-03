@@ -38,6 +38,12 @@ IMAGE(0)
 IMAGE(1)
 IMAGE(2)
 IMAGE(3)
+IMAGE(16)
+u32 raw_load_dlc(__amdgpu_buffer_rsrc_t r) { return __builtin_amdgcn_raw_buffer_load_b32(r, 4*__builtin_amdgcn_workitem_id_x(), 0, 4); }
+typedef const u32 __attribute__((address_space(1))) *const_global_u32;
+__attribute__((amdgpu_kernel)) void nt_uniform(const_global_u32 p, global_u32 q) {
+  q[__builtin_amdgcn_workitem_id_x()] = __builtin_nontemporal_load(p);
+}
 """
 
 
@@ -119,11 +125,17 @@ def main():
         check(name, opcode, policy, global_bits)
     check("atomic_used", "buffer_atomic_add", 3, buffer_bits)
     check("atomic_unused", "buffer_atomic_add", 2, buffer_bits)
-    for policy in range(4):
-        check(f"image_load_{policy}", "image_load", policy, [(1, 13), (2, 25)])
-        check(f"image_store_{policy}", "image_store", policy, [(1, 13), (2, 25)])
+    for policy in (0, 1, 2, 3, 16):
+        image_bits = [(1, 13), (2, 25), (16, 7)]
+        check(f"image_load_{policy}", "image_load", policy, image_bits)
+        check(f"image_store_{policy}", "image_store", policy, image_bits)
+    check("raw_load_dlc", "buffer_load_dword", 0, buffer_bits)
+    check("nt_uniform", "s_load_dword", 0, [(1, 16)])
     print(f"PASS: {checks} encoded-instruction checks. No GPU execution.")
     print("KNOWN DEFECT: SMEM SLC/SCC arguments do not reach the encoding.")
+    print("KNOWN DEFECT: Unsupported raw-buffer DLC is silently dropped.")
+    print("BASELINE LIMIT: Uniform non-temporal loads can select SMEM without GLC/SLC.")
+    print("EXPERIMENTAL: SCC checks establish encoding, not hardware cache behavior.")
 
 
 if __name__ == "__main__":
