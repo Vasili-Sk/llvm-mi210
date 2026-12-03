@@ -2337,11 +2337,28 @@ RegBankLegalizeRules::RegBankLegalizeRules(const GCNSubtarget &_ST,
       .Div(S32, {{Vgpr32}, {IntrId, Vgpr32, VgprV2S16, Vgpr32}})
       .Uni(S32, {{UniInVgprS32}, {IntrId, Vgpr32, VgprV2S16, Vgpr32}});
 
-  addRulesForIOpcs({amdgcn_global_load_cache_b32})
+  addRulesForIOpcs({amdgcn_global_load_cache_b8, amdgcn_global_load_cache_b16,
+                    amdgcn_global_load_cache_b32})
       .Any({{DivS32}, {{Vgpr32}, {IntrId, VgprP1, Imm}}})
       .Any({{UniS32}, {{UniInVgprS32}, {IntrId, VgprP1, Imm}}});
-  addRulesForIOpcs({amdgcn_global_store_cache_b32})
+  addRulesForIOpcs({amdgcn_global_store_cache_b8, amdgcn_global_store_cache_b16,
+                    amdgcn_global_store_cache_b32})
       .Any({{}, {{}, {IntrId, VgprP1, Vgpr32, Imm}}});
+  addRulesForIOpcs({amdgcn_global_load_cache_b64})
+      .Any({{DivV2S32}, {{VgprV2S32}, {IntrId, VgprP1, Imm}}})
+      .Any({{UniV2S32}, {{UniInVgprV2S32}, {IntrId, VgprP1, Imm}}});
+  addRulesForIOpcs({amdgcn_global_store_cache_b64})
+      .Any({{}, {{}, {IntrId, VgprP1, VgprV2S32, Imm}}});
+  addRulesForIOpcs({amdgcn_global_load_cache_b96})
+      .Any({{DivV3S32}, {{VgprV3S32}, {IntrId, VgprP1, Imm}}})
+      .Any({{UniV3S32}, {{UniInVgprV3S32}, {IntrId, VgprP1, Imm}}});
+  addRulesForIOpcs({amdgcn_global_store_cache_b96})
+      .Any({{}, {{}, {IntrId, VgprP1, VgprV3S32, Imm}}});
+  addRulesForIOpcs({amdgcn_global_load_cache_b128})
+      .Any({{DivV4S32}, {{VgprV4S32}, {IntrId, VgprP1, Imm}}})
+      .Any({{UniV4S32}, {{UniInVgprV4S32}, {IntrId, VgprP1, Imm}}});
+  addRulesForIOpcs({amdgcn_global_store_cache_b128})
+      .Any({{}, {{}, {IntrId, VgprP1, VgprV4S32, Imm}}});
 
   addRulesForIOpcs({amdgcn_global_load_b128}, StandardB)
       .Uni(B128, {{UniInVgprB128}, {IntrId, SgprP1}})

@@ -2397,13 +2397,38 @@ bool AMDGPUInstructionSelector::selectG_INTRINSIC_W_SIDE_EFFECTS(
     MachineInstr &I) const {
   Intrinsic::ID IntrinsicID = cast<GIntrinsic>(I).getIntrinsicID();
   switch (IntrinsicID) {
+  case Intrinsic::amdgcn_global_load_cache_b8:
+  case Intrinsic::amdgcn_global_store_cache_b8:
+  case Intrinsic::amdgcn_global_load_cache_b16:
+  case Intrinsic::amdgcn_global_store_cache_b16:
   case Intrinsic::amdgcn_global_load_cache_b32:
-  case Intrinsic::amdgcn_global_store_cache_b32: {
-    bool IsStore = IntrinsicID == Intrinsic::amdgcn_global_store_cache_b32;
+  case Intrinsic::amdgcn_global_store_cache_b32:
+  case Intrinsic::amdgcn_global_load_cache_b64:
+  case Intrinsic::amdgcn_global_store_cache_b64:
+  case Intrinsic::amdgcn_global_load_cache_b96:
+  case Intrinsic::amdgcn_global_store_cache_b96:
+  case Intrinsic::amdgcn_global_load_cache_b128:
+  case Intrinsic::amdgcn_global_store_cache_b128: {
+    bool IsStore = I.getNumExplicitDefs() == 0;
     unsigned PtrIdx = IsStore ? 1 : 2;
-    auto MIB = BuildMI(*I.getParent(), I, I.getDebugLoc(),
-                      TII.get(IsStore ? AMDGPU::GLOBAL_STORE_DWORD
-                                      : AMDGPU::GLOBAL_LOAD_DWORD));
+    unsigned Opcode;
+    switch ((*I.memoperands_begin())->getSize().getValue()) {
+#define GLOBAL_CACHE_OPCODE(Bytes, Load, Store)                                \
+  case Bytes:                                                                  \
+    Opcode =                                                                   \
+        IsStore ? AMDGPU::GLOBAL_STORE_##Store : AMDGPU::GLOBAL_LOAD_##Load;   \
+    break;
+      GLOBAL_CACHE_OPCODE(1, UBYTE, BYTE)
+      GLOBAL_CACHE_OPCODE(2, USHORT, SHORT)
+      GLOBAL_CACHE_OPCODE(4, DWORD, DWORD)
+      GLOBAL_CACHE_OPCODE(8, DWORDX2, DWORDX2)
+      GLOBAL_CACHE_OPCODE(12, DWORDX3, DWORDX3)
+      GLOBAL_CACHE_OPCODE(16, DWORDX4, DWORDX4)
+#undef GLOBAL_CACHE_OPCODE
+    default:
+      llvm_unreachable("invalid global cache access size");
+    }
+    auto MIB = BuildMI(*I.getParent(), I, I.getDebugLoc(), TII.get(Opcode));
     if (!IsStore)
       MIB.addDef(I.getOperand(0).getReg());
     MIB.addUse(I.getOperand(PtrIdx).getReg());

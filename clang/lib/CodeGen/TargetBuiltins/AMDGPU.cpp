@@ -1036,20 +1036,60 @@ Value *CodeGenFunction::EmitAMDGPUBuiltinExpr(unsigned BuiltinID,
     llvm::Function *F = CGM.getIntrinsic(IID, {Args[0]->getType()});
     return Builder.CreateCall(F, {Args});
   }
+  case AMDGPU::BI__builtin_amdgcn_global_load_cache_b8:
+  case AMDGPU::BI__builtin_amdgcn_global_store_cache_b8:
+  case AMDGPU::BI__builtin_amdgcn_global_load_cache_b16:
+  case AMDGPU::BI__builtin_amdgcn_global_store_cache_b16:
   case AMDGPU::BI__builtin_amdgcn_global_load_cache_b32:
-  case AMDGPU::BI__builtin_amdgcn_global_store_cache_b32: {
-    bool IsStore = BuiltinID == AMDGPU::BI__builtin_amdgcn_global_store_cache_b32;
+  case AMDGPU::BI__builtin_amdgcn_global_store_cache_b32:
+  case AMDGPU::BI__builtin_amdgcn_global_load_cache_b64:
+  case AMDGPU::BI__builtin_amdgcn_global_store_cache_b64:
+  case AMDGPU::BI__builtin_amdgcn_global_load_cache_b96:
+  case AMDGPU::BI__builtin_amdgcn_global_store_cache_b96:
+  case AMDGPU::BI__builtin_amdgcn_global_load_cache_b128:
+  case AMDGPU::BI__builtin_amdgcn_global_store_cache_b128: {
+    llvm::Intrinsic::ID IID;
+    bool IsStore;
+    switch (BuiltinID) {
+#define GLOBAL_CACHE_WIDTH(W)                                                  \
+  case AMDGPU::BI__builtin_amdgcn_global_load_cache_b##W:                      \
+    IID = Intrinsic::amdgcn_global_load_cache_b##W;                            \
+    IsStore = false;                                                           \
+    break;                                                                     \
+  case AMDGPU::BI__builtin_amdgcn_global_store_cache_b##W:                     \
+    IID = Intrinsic::amdgcn_global_store_cache_b##W;                           \
+    IsStore = true;                                                            \
+    break;
+      GLOBAL_CACHE_WIDTH(8)
+      GLOBAL_CACHE_WIDTH(16)
+      GLOBAL_CACHE_WIDTH(32)
+      GLOBAL_CACHE_WIDTH(64)
+      GLOBAL_CACHE_WIDTH(96)
+      GLOBAL_CACHE_WIDTH(128)
+#undef GLOBAL_CACHE_WIDTH
+    default:
+      llvm_unreachable("not a global cache builtin");
+    }
     Value *Ptr = EmitScalarExpr(E->getArg(0));
-    Ptr = Builder.CreatePointerCast(Ptr, llvm::PointerType::get(getLLVMContext(), 1));
+    Ptr = Builder.CreatePointerCast(
+        Ptr, llvm::PointerType::get(getLLVMContext(), 1));
     SmallVector<Value *, 3> Args{Ptr};
-    if (IsStore)
-      Args.push_back(EmitScalarExpr(E->getArg(1)));
+    if (IsStore) {
+      Value *Data = EmitScalarExpr(E->getArg(1));
+      // Native byte/short instructions use a legal 32-bit register carrier.
+      if (Data->getType()->isIntegerTy() &&
+          Data->getType()->getIntegerBitWidth() < 32)
+        Data = Builder.CreateZExt(Data, Int32Ty);
+      Args.push_back(Data);
+    }
     Args.push_back(Builder.getInt32(E->getArg(IsStore ? 2 : 1)
-                                       ->EvaluateKnownConstInt(getContext())
-                                       .getZExtValue()));
-    return Builder.CreateCall(CGM.getIntrinsic(
-        IsStore ? Intrinsic::amdgcn_global_store_cache_b32
-                : Intrinsic::amdgcn_global_load_cache_b32), Args);
+                                        ->EvaluateKnownConstInt(getContext())
+                                        .getZExtValue()));
+    Value *Result = Builder.CreateCall(CGM.getIntrinsic(IID), Args);
+    if (!IsStore && E->getType()->isIntegerType() &&
+        getContext().getTypeSize(E->getType()) < 32)
+      Result = Builder.CreateTrunc(Result, ConvertType(E->getType()));
+    return Result;
   }
   case AMDGPU::BI__builtin_amdgcn_global_load_b128:
   case AMDGPU::BI__builtin_amdgcn_global_store_b128: {

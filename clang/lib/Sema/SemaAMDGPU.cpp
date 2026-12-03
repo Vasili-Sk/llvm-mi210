@@ -30,6 +30,7 @@
 #include "llvm/Support/AtomicOrdering.h"
 #include "llvm/TargetParser/AMDGPUTargetParser.h"
 #include "llvm/TargetParser/AtomicScope.h"
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -38,9 +39,23 @@ namespace clang {
 
 SemaAMDGPU::SemaAMDGPU(Sema &S) : SemaBase(S) {}
 
-static bool checkGlobalCacheB32Builtin(Sema &S, const TargetInfo &TI,
-                                      unsigned BuiltinID, CallExpr *TheCall) {
-  bool IsStore = BuiltinID == AMDGPU::BI__builtin_amdgcn_global_store_cache_b32;
+static bool checkGlobalCacheBuiltin(Sema &S, const TargetInfo &TI,
+                                    unsigned BuiltinID, CallExpr *TheCall) {
+  std::string BuiltinName = S.Context.BuiltinInfo.getName(BuiltinID);
+  StringRef Name = BuiltinName;
+  bool IsStore = Name.contains("_store_");
+  unsigned Width;
+  bool InvalidWidth =
+      Name.rsplit('_').second.drop_front().getAsInteger(10, Width);
+  assert(!InvalidWidth && "invalid global cache builtin width");
+  (void)InvalidWidth;
+  unsigned Alignment = std::min(Width / 8, 4u);
+  QualType DataTy =
+      Width == 8    ? S.Context.UnsignedCharTy
+      : Width == 16 ? S.Context.UnsignedShortTy
+      : Width == 32
+          ? S.Context.UnsignedIntTy
+          : S.Context.getExtVectorType(S.Context.UnsignedIntTy, Width / 32);
   unsigned N = IsStore ? 3 : 2;
   if (S.checkArgCountRange(TheCall, N, N))
     return true;
@@ -48,7 +63,9 @@ static bool checkGlobalCacheB32Builtin(Sema &S, const TargetInfo &TI,
     S.Diag(TheCall->getExprLoc(), diag::err_amdgcn_global_cache) << Message;
     return true;
   };
-  if (TI.getTargetOpts().CPU != "gfx90a")
+  if (TI.getTargetOpts().CPU != "gfx90a" &&
+      !(TI.getTargetOpts().CPU.empty() &&
+        TI.getTriple().getSubArch() == llvm::Triple::AMDGPUSubArch90A))
     return Error("requires gfx90a");
   for (Expr *Arg : TheCall->arguments())
     if (Arg->isTypeDependent() || Arg->isValueDependent())
@@ -71,7 +88,7 @@ static bool checkGlobalCacheB32Builtin(Sema &S, const TargetInfo &TI,
   if (IsStore && Pointee.isConstQualified())
     return Error("rejects const store pointees");
   // A weak alignment guarantee alone does not prove misalignment. Only a
-  // known object base aligned to four bytes and a nonmultiple offset do so.
+  // known object base with sufficient alignment and a nonmultiple offset do so.
   // Do not fold expressions with side effects or assume pointer-type alignment.
   Expr::EvalResult Address;
   if (!Ptr.get()->HasSideEffects(S.Context) &&
@@ -81,9 +98,11 @@ static bool checkGlobalCacheB32Builtin(Sema &S, const TargetInfo &TI,
         Address.Val.getLValueBase().dyn_cast<const ValueDecl *>());
     if (Base && !Base->getType()->isReferenceType() &&
         !Base->hasDependentAlignment() &&
-        S.Context.getDeclAlign(Base).getQuantity() >= 4 &&
-        Address.Val.getLValueOffset().getQuantity() % 4 != 0)
-      return Error("requires four-byte alignment for this object offset");
+        S.Context.getDeclAlign(Base).getQuantity() >= Alignment &&
+        Address.Val.getLValueOffset().getQuantity() % Alignment != 0)
+      return Error(Alignment == 2
+                       ? "requires two-byte alignment for this object offset"
+                       : "requires four-byte alignment for this object offset");
   }
   TheCall->setArg(0, Ptr.get());
   Expr *Policy = TheCall->getArg(N - 1);
@@ -96,12 +115,15 @@ static bool checkGlobalCacheB32Builtin(Sema &S, const TargetInfo &TI,
     return Error("requires policy from 0 to 3");
   if (IsStore) {
     ExprResult Data = TheCall->getArg(1);
-    if (S.CheckSingleAssignmentConstraints(S.Context.UnsignedIntTy, Data) !=
+    if (S.CheckSingleAssignmentConstraints(DataTy, Data) !=
         AssignConvertType::Compatible)
-      return Error("requires unsigned integer store data");
+      return Error(
+          Width == 32
+              ? "requires unsigned integer store data"
+              : "requires matching unsigned scalar or vector store data");
     TheCall->setArg(1, Data.get());
   }
-  TheCall->setType(IsStore ? S.Context.VoidTy : S.Context.UnsignedIntTy);
+  TheCall->setType(IsStore ? S.Context.VoidTy : DataTy);
   return false;
 }
 
@@ -165,9 +187,11 @@ bool SemaAMDGPU::CheckAMDGCNBuiltinFunctionCall(const TargetInfo &TI,
                                                 unsigned BuiltinID,
                                                 CallExpr *TheCall) {
   // These fixed-target builtins also support namespace-scope type queries.
-  if (BuiltinID == AMDGPU::BI__builtin_amdgcn_global_load_cache_b32 ||
-      BuiltinID == AMDGPU::BI__builtin_amdgcn_global_store_cache_b32)
-    return checkGlobalCacheB32Builtin(SemaRef, TI, BuiltinID, TheCall);
+  std::string BuiltinSpelling = getASTContext().BuiltinInfo.getName(BuiltinID);
+  StringRef BuiltinName = BuiltinSpelling;
+  if (BuiltinName.starts_with("__builtin_amdgcn_global_load_cache_b") ||
+      BuiltinName.starts_with("__builtin_amdgcn_global_store_cache_b"))
+    return checkGlobalCacheBuiltin(SemaRef, TI, BuiltinID, TheCall);
 
   bool IsGFX90A = TI.getTargetOpts().CPU == "gfx90a" ||
                   (TI.getTargetOpts().CPU.empty() &&

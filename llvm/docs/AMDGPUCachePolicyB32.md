@@ -1,5 +1,9 @@
 # gfx90a global cache b32 builtins
 
+The native-width extension is in
+[AMDGPUCachePolicyWidths.md](AMDGPUCachePolicyWidths.md).
+The b32 public type and four-byte access remain unchanged.
+
 Current existing-family validation is recorded in
 [AMDGPUCachePolicyValidation.md](AMDGPUCachePolicyValidation.md).
 It replaces the old silent-drop expectations below.

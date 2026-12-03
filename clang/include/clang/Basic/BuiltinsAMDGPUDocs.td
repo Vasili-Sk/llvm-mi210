@@ -87,12 +87,24 @@ for prefetching data and instructions.
 
 def DocCatAMDGPUGlobalCache : DocumentationCategory<"Global Cache Policy Builtins">;
 
-def DocGlobalCacheB32 : Documentation {
+def DocGlobalCache : Documentation {
   let Category = DocCatAMDGPUGlobalCache;
   let Content = [{
-On gfx90a, load or store four bytes of object representation with exact GLC/SLC
-policy. The load takes (pointer, policy) and returns unsigned int. The store
-takes (pointer, unsigned_bits, policy). Policy must be an integer constant:
+On gfx90a, load or store object representation with exact GLC/SLC policy.
+The suffix b8, b16, b32, b64, b96, or b128 selects exactly 1, 2, 4, 8, 12,
+or 16 bytes. The load takes (pointer, policy). The store takes
+(pointer, unsigned_bits, policy). Store data has the load result type.
+The b8 result is unsigned char. The b16 result is unsigned short.
+The b32 result is unsigned int. The b64, b96, and b128 results are Clang
+extended vectors of 2, 3, and 4 unsigned int elements. For example::
+
+  typedef unsigned u3 __attribute__((ext_vector_type(3)));
+  u3 bits = __builtin_amdgcn_global_load_cache_b96(src, 0);
+  __builtin_amdgcn_global_store_cache_b96(dst, bits, 2);
+
+The b96 access is 12 bytes even when sizeof(u3) is 16.
+Byte and short results zero-extend when promoted.
+Policy must be an integer constant:
 0 = none, 1 = GLC, 2 = SLC, 3 = GLC|SLC. Other bits are not supported.
 
 The compiler predefines ``__AMDCACHE(l1,l2)`` for gfx90a device C, C++, and HIP
@@ -116,8 +128,10 @@ policies remain supported.
 
 The pointer must use address space 0 or 1. Pointers to object storage passed as
 ``void *`` are also accepted. An address-space-0 pointer must point to global
-memory. The access requires four-byte alignment and four accessible
-bytes in a live object. Known object-base offsets that prove misalignment are
+memory. The access requires 1-byte alignment for b8, 2-byte alignment for
+b16, and 4-byte alignment for b32 and wider forms. The result vector's ABI
+alignment is not the pointer alignment. All payload bytes must be accessible
+in a live object. Known object-base offsets that prove misalignment are
 diagnosed. Unknown alignment remains a caller precondition. No runtime check
 is added. Loads accept const objects. Stores reject const objects.
 Both operations reject volatile and atomic objects. They transfer raw bits and

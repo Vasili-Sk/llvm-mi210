@@ -1925,27 +1925,47 @@ void SITargetLowering::getTgtMemIntrinsic(SmallVectorImpl<IntrinsicInfo> &Infos,
     Infos.push_back(Info);
     return;
   }
+  case Intrinsic::amdgcn_global_load_cache_b8:
+  case Intrinsic::amdgcn_global_store_cache_b8:
+  case Intrinsic::amdgcn_global_load_cache_b16:
+  case Intrinsic::amdgcn_global_store_cache_b16:
   case Intrinsic::amdgcn_global_load_cache_b32:
-  case Intrinsic::amdgcn_global_store_cache_b32: {
+  case Intrinsic::amdgcn_global_store_cache_b32:
+  case Intrinsic::amdgcn_global_load_cache_b64:
+  case Intrinsic::amdgcn_global_store_cache_b64:
+  case Intrinsic::amdgcn_global_load_cache_b96:
+  case Intrinsic::amdgcn_global_store_cache_b96:
+  case Intrinsic::amdgcn_global_load_cache_b128:
+  case Intrinsic::amdgcn_global_store_cache_b128: {
     // This shared path supplies MMOs to SelectionDAG and the IRTranslator.
     // Validate direct IR too. Never mask unsupported bits or infer nontemporal.
-    bool IsStore = IntrID == Intrinsic::amdgcn_global_store_cache_b32;
+    bool IsStore = CI.getType()->isVoidTy();
     const auto *Policy = dyn_cast<ConstantInt>(CI.getArgOperand(IsStore ? 2 : 1));
+    StringRef Width = CI.getCalledFunction()->getName().rsplit('.').second;
     if (MF.getSubtarget<GCNSubtarget>().getCPU() != "gfx90a")
-      report_fatal_error("global cache b32 intrinsic requires gfx90a",
+      report_fatal_error("global cache " + Width + " intrinsic requires gfx90a",
                          /*gen_crash_diag=*/false);
     if (!Policy || Policy->getValue().ugt(3))
-      report_fatal_error("global cache b32 intrinsic requires policy from 0 to 3",
+      report_fatal_error("global cache " + Width +
+                             " intrinsic requires policy from 0 to 3",
                          /*gen_crash_diag=*/false);
     if (CI.hasMetadata(LLVMContext::MD_nontemporal))
-      report_fatal_error("global cache b32 intrinsic rejects nontemporal metadata",
+      report_fatal_error("global cache " + Width +
+                             " intrinsic rejects nontemporal metadata",
                          /*gen_crash_diag=*/false);
     Info.opc = IsStore ? ISD::INTRINSIC_VOID : ISD::INTRINSIC_W_CHAIN;
-    Info.memVT = MVT::i32;
+    Type *DataTy = IsStore ? CI.getArgOperand(1)->getType() : CI.getType();
+    Info.memVT = MVT::getVT(DataTy);
+    if (IntrID == Intrinsic::amdgcn_global_load_cache_b8 ||
+        IntrID == Intrinsic::amdgcn_global_store_cache_b8)
+      Info.memVT = MVT::i8;
+    else if (IntrID == Intrinsic::amdgcn_global_load_cache_b16 ||
+             IntrID == Intrinsic::amdgcn_global_store_cache_b16)
+      Info.memVT = MVT::i16;
     Info.ptrVal = CI.getArgOperand(0);
     Info.offset = 0;
-    Info.size = 4;
-    Info.align = Align(4);
+    Info.size = Info.memVT.getStoreSize();
+    Info.align = Align(std::min<uint64_t>(Info.size, 4));
     Info.flags = IsStore ? MachineMemOperand::MOStore : MachineMemOperand::MOLoad;
     Info.order = AtomicOrdering::NotAtomic;
     Infos.push_back(Info);

@@ -961,18 +961,31 @@ class AMDGPUGlobalLoad : Intrinsic <
 >;
 
 // Exact gfx90a GLC/SLC policy. These accesses are not volatile or atomic.
-def int_amdgcn_global_load_cache_b32 : Intrinsic<
-  [llvm_i32_ty], [global_ptr_ty, llvm_i32_ty],
+class AMDGPUGlobalCacheLoad<LLVMType DataTy, int Alignment> : Intrinsic<
+  [DataTy], [global_ptr_ty, llvm_i32_ty],
   [IntrReadMem, IntrArgMemOnly, ReadOnly<ArgIndex<0>>,
-   NoCapture<ArgIndex<0>>, Align<ArgIndex<0>, 4>, ImmArg<ArgIndex<1>>,
+   NoCapture<ArgIndex<0>>, Align<ArgIndex<0>, Alignment>, ImmArg<ArgIndex<1>>,
    IntrWillReturn, IntrNoCallback, IntrNoFree], "",
   [SDNPMemOperand, SDNPMayLoad]>;
-def int_amdgcn_global_store_cache_b32 : Intrinsic<
-  [], [global_ptr_ty, llvm_i32_ty, llvm_i32_ty],
+class AMDGPUGlobalCacheStore<LLVMType DataTy, int Alignment> : Intrinsic<
+  [], [global_ptr_ty, DataTy, llvm_i32_ty],
   [IntrWriteMem, IntrArgMemOnly, WriteOnly<ArgIndex<0>>,
-   NoCapture<ArgIndex<0>>, Align<ArgIndex<0>, 4>, ImmArg<ArgIndex<2>>,
+   NoCapture<ArgIndex<0>>, Align<ArgIndex<0>, Alignment>, ImmArg<ArgIndex<2>>,
    IntrWillReturn, IntrNoCallback, IntrNoFree], "",
   [SDNPMemOperand, SDNPMayStore]>;
+
+def int_amdgcn_global_load_cache_b8 : AMDGPUGlobalCacheLoad<llvm_i32_ty, 1>;
+def int_amdgcn_global_store_cache_b8 : AMDGPUGlobalCacheStore<llvm_i32_ty, 1>;
+def int_amdgcn_global_load_cache_b16 : AMDGPUGlobalCacheLoad<llvm_i32_ty, 2>;
+def int_amdgcn_global_store_cache_b16 : AMDGPUGlobalCacheStore<llvm_i32_ty, 2>;
+def int_amdgcn_global_load_cache_b32 : AMDGPUGlobalCacheLoad<llvm_i32_ty, 4>;
+def int_amdgcn_global_store_cache_b32 : AMDGPUGlobalCacheStore<llvm_i32_ty, 4>;
+def int_amdgcn_global_load_cache_b64 : AMDGPUGlobalCacheLoad<llvm_v2i32_ty, 4>;
+def int_amdgcn_global_store_cache_b64 : AMDGPUGlobalCacheStore<llvm_v2i32_ty, 4>;
+def int_amdgcn_global_load_cache_b96 : AMDGPUGlobalCacheLoad<llvm_v3i32_ty, 4>;
+def int_amdgcn_global_store_cache_b96 : AMDGPUGlobalCacheStore<llvm_v3i32_ty, 4>;
+def int_amdgcn_global_load_cache_b128 : AMDGPUGlobalCacheLoad<llvm_v4i32_ty, 4>;
+def int_amdgcn_global_store_cache_b128 : AMDGPUGlobalCacheStore<llvm_v4i32_ty, 4>;
 
 def int_amdgcn_global_store_b128 : AMDGPUGlobalStore;
 def int_amdgcn_global_load_b128 : AMDGPUGlobalLoad;

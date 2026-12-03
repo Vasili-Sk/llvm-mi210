@@ -1872,15 +1872,25 @@ multiclass GlobalFLATStorePats<FLAT_Pseudo inst, SDPatternOperator node,
   }
 }
 
-let SubtargetPredicate = isGFX90AOnly in {
+// The subword forms use i32 carriers but retain their byte/short MMOs.
+multiclass GlobalCachePats<int Width, ValueType VT, RegisterClass RC,
+                           string Load, string Store> {
   def : GCNPat<
-    (i32 (int_amdgcn_global_load_cache_b32
+    (VT (!cast<Intrinsic>("int_amdgcn_global_load_cache_b"#Width)
       (GlobalOffset (i64 VReg_64:$ptr), i32:$offset), (i32 timm:$cpol))),
-    (GLOBAL_LOAD_DWORD $ptr, $offset, $cpol)>;
+    (!cast<FLAT_Pseudo>("GLOBAL_LOAD_"#Load) $ptr, $offset, $cpol)>;
   def : GCNPat<
-    (int_amdgcn_global_store_cache_b32
-      (GlobalOffset (i64 VReg_64:$ptr), i32:$offset), i32:$data, (i32 timm:$cpol)),
-    (GLOBAL_STORE_DWORD $ptr, VGPR_32:$data, $offset, $cpol)>;
+    (!cast<Intrinsic>("int_amdgcn_global_store_cache_b"#Width)
+      (GlobalOffset (i64 VReg_64:$ptr), i32:$offset), VT:$data, (i32 timm:$cpol)),
+    (!cast<FLAT_Pseudo>("GLOBAL_STORE_"#Store) $ptr, RC:$data, $offset, $cpol)>;
+}
+let SubtargetPredicate = isGFX90AOnly in {
+  defm : GlobalCachePats<8, i32, VGPR_32, "UBYTE", "BYTE">;
+  defm : GlobalCachePats<16, i32, VGPR_32, "USHORT", "SHORT">;
+  defm : GlobalCachePats<32, i32, VGPR_32, "DWORD", "DWORD">;
+  defm : GlobalCachePats<64, v2i32, VReg_64, "DWORDX2", "DWORDX2">;
+  defm : GlobalCachePats<96, v3i32, VReg_96, "DWORDX3", "DWORDX3">;
+  defm : GlobalCachePats<128, v4i32, VReg_128, "DWORDX4", "DWORDX4">;
 }
 
 def global_load_b128_intrin_pat : PatFrag<
