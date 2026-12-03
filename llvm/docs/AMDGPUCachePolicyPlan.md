@@ -121,7 +121,7 @@ Required rules:
 - Reject known LDS, private, constant, resource, function, and other unsupported pointer address spaces in the first release.
 - Accept const pointees for loads. Reject const pointees for stores.
 - Reject volatile and atomic pointees before implicit conversion can erase their qualifiers.
-- Require four readable bytes for a load or four writable bytes for a store. Require four-byte alignment. Misaligned calls violate the documented precondition; diagnose provable violations where practical. Do not add a runtime alignment check.
+- Require four readable bytes for a load or four writable bytes for a store. Require four-byte alignment. Misaligned calls violate the documented precondition. Diagnose known object-base offsets that prove misalignment. Unknown alignment remains a caller precondition. Do not add a runtime alignment check.
 - Transfer the four-byte object representation. Do not attach false integer-pointee TBAA. Typed float and signed wrappers use bit-preserving conversions, not numeric conversion or an incompatible lvalue cast.
 - The object must be live and the access must follow ordinary non-atomic race rules. Policy bits do not make unsynchronized communication valid.
 - Support exactly policies 0, 1, 2, and 3: NONE, GLC, SLC, and GLC|SLC.

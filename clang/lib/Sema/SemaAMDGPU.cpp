@@ -37,9 +37,81 @@ namespace clang {
 
 SemaAMDGPU::SemaAMDGPU(Sema &S) : SemaBase(S) {}
 
+static bool checkGlobalCacheB32Builtin(Sema &S, const TargetInfo &TI,
+                                      unsigned BuiltinID, CallExpr *TheCall) {
+  bool IsStore = BuiltinID == AMDGPU::BI__builtin_amdgcn_global_store_cache_b32;
+  unsigned N = IsStore ? 3 : 2;
+  if (S.checkArgCountRange(TheCall, N, N))
+    return true;
+  auto Error = [&](StringRef Message) {
+    S.Diag(TheCall->getExprLoc(), diag::err_amdgcn_global_cache) << Message;
+    return true;
+  };
+  if (TI.getTargetOpts().CPU != "gfx90a")
+    return Error("requires gfx90a");
+  for (Expr *Arg : TheCall->arguments())
+    if (Arg->isTypeDependent() || Arg->isValueDependent())
+      return false;
+  // Custom checking runs before prototype conversions can erase qualifiers.
+  ExprResult Ptr = S.DefaultFunctionArrayLvalueConversion(TheCall->getArg(0));
+  if (Ptr.isInvalid())
+    return true;
+  QualType Ty = Ptr.get()->getType();
+  if (!Ty->isPointerType() ||
+      (!Ty->getPointeeType()->isObjectType() &&
+       !Ty->getPointeeType()->isVoidType()))
+    return Error("requires an object pointer");
+  QualType Pointee = Ty->getPointeeType();
+  unsigned AS = S.Context.getTargetAddressSpace(Pointee.getAddressSpace());
+  if (AS != 0 && AS != 1)
+    return Error("requires address space 0 or 1");
+  if (Pointee.isVolatileQualified() || Pointee->isAtomicType())
+    return Error("rejects volatile and atomic pointees");
+  if (IsStore && Pointee.isConstQualified())
+    return Error("rejects const store pointees");
+  // A weak alignment guarantee alone does not prove misalignment. Only a
+  // known object base aligned to four bytes and a nonmultiple offset do so.
+  // Do not fold expressions with side effects or assume pointer-type alignment.
+  Expr::EvalResult Address;
+  if (!Ptr.get()->HasSideEffects(S.Context) &&
+      Ptr.get()->EvaluateAsRValue(Address, S.Context) &&
+      !Address.hasSideEffects() && Address.Val.isLValue()) {
+    const auto *Base = dyn_cast_or_null<VarDecl>(
+        Address.Val.getLValueBase().dyn_cast<const ValueDecl *>());
+    if (Base && !Base->getType()->isReferenceType() &&
+        !Base->hasDependentAlignment() &&
+        S.Context.getDeclAlign(Base).getQuantity() >= 4 &&
+        Address.Val.getLValueOffset().getQuantity() % 4 != 0)
+      return Error("requires four-byte alignment for this object offset");
+  }
+  TheCall->setArg(0, Ptr.get());
+  Expr *Policy = TheCall->getArg(N - 1);
+  if (!Policy->getType()->isIntegralOrEnumerationType())
+    return Error("requires an integer constant policy from 0 to 3");
+  llvm::APSInt Value;
+  if (S.VerifyIntegerConstantExpression(Policy, &Value).isInvalid())
+    return true;
+  if (Value.isNegative() || Value.ugt(3))
+    return Error("requires policy from 0 to 3");
+  if (IsStore) {
+    ExprResult Data = TheCall->getArg(1);
+    if (S.CheckSingleAssignmentConstraints(S.Context.UnsignedIntTy, Data) !=
+        AssignConvertType::Compatible)
+      return Error("requires unsigned integer store data");
+    TheCall->setArg(1, Data.get());
+  }
+  TheCall->setType(IsStore ? S.Context.VoidTy : S.Context.UnsignedIntTy);
+  return false;
+}
+
 bool SemaAMDGPU::CheckAMDGCNBuiltinFunctionCall(const TargetInfo &TI,
                                                 unsigned BuiltinID,
                                                 CallExpr *TheCall) {
+  // These fixed-target builtins also support namespace-scope type queries.
+  if (BuiltinID == AMDGPU::BI__builtin_amdgcn_global_load_cache_b32 ||
+      BuiltinID == AMDGPU::BI__builtin_amdgcn_global_store_cache_b32)
+    return checkGlobalCacheB32Builtin(SemaRef, TI, BuiltinID, TheCall);
+
   const auto *FD = SemaRef.getCurFunctionDecl(/*AllowLambda=*/true);
   assert(FD && "AMDGPU builtins should not be used outside of a function");
   llvm::StringMap<bool> CallerFeatureMap;
@@ -52,62 +124,6 @@ bool SemaAMDGPU::CheckAMDGCNBuiltinFunctionCall(const TargetInfo &TI,
       Builtin::evaluateRequiredTargetFeatures("gfx940-insts", CallerFeatureMap);
 
   switch (BuiltinID) {
-  case AMDGPU::BI__builtin_amdgcn_global_load_cache_b32:
-  case AMDGPU::BI__builtin_amdgcn_global_store_cache_b32: {
-    bool IsStore = BuiltinID == AMDGPU::BI__builtin_amdgcn_global_store_cache_b32;
-    unsigned N = IsStore ? 3 : 2;
-    if (SemaRef.checkArgCountRange(TheCall, N, N))
-      return true;
-    auto Error = [&](StringRef Message) {
-      SemaRef.Diag(TheCall->getExprLoc(), diag::err_amdgcn_global_cache)
-          << Message;
-      return true;
-    };
-    if (TI.getTargetOpts().CPU != "gfx90a")
-      return Error("requires gfx90a");
-    for (Expr *Arg : TheCall->arguments())
-      if (Arg->isTypeDependent() || Arg->isValueDependent())
-        return false;
-    // Custom checking runs before prototype conversions can erase qualifiers.
-    ExprResult Ptr =
-        SemaRef.DefaultFunctionArrayLvalueConversion(TheCall->getArg(0));
-    if (Ptr.isInvalid())
-      return true;
-    QualType Ty = Ptr.get()->getType();
-    if (!Ty->isPointerType() ||
-        (!Ty->getPointeeType()->isObjectType() &&
-         !Ty->getPointeeType()->isVoidType()))
-      return Error("requires an object pointer");
-    QualType Pointee = Ty->getPointeeType();
-    unsigned AS =
-        getASTContext().getTargetAddressSpace(Pointee.getAddressSpace());
-    if (AS != 0 && AS != 1)
-      return Error("requires address space 0 or 1");
-    if (Pointee.isVolatileQualified() || Pointee->isAtomicType())
-      return Error("rejects volatile and atomic pointees");
-    if (IsStore && Pointee.isConstQualified())
-      return Error("rejects const store pointees");
-    TheCall->setArg(0, Ptr.get());
-    Expr *Policy = TheCall->getArg(N - 1);
-    if (!Policy->getType()->isIntegralOrEnumerationType())
-      return Error("requires an integer constant policy from 0 to 3");
-    llvm::APSInt Value;
-    if (SemaRef.VerifyIntegerConstantExpression(Policy, &Value).isInvalid())
-      return true;
-    if (Value.isNegative() || Value.ugt(3))
-      return Error("requires policy from 0 to 3");
-    if (IsStore) {
-      ExprResult Data = TheCall->getArg(1);
-      if (SemaRef.CheckSingleAssignmentConstraints(getASTContext().UnsignedIntTy,
-                                                    Data) !=
-          AssignConvertType::Compatible)
-        return Error("requires unsigned integer store data");
-      TheCall->setArg(1, Data.get());
-    }
-    TheCall->setType(IsStore ? getASTContext().VoidTy
-                            : getASTContext().UnsignedIntTy);
-    return false;
-  }
   case AMDGPU::BI__builtin_amdgcn_global_load_lds_base: {
     if (!HasGFX90AInsts || HasGFX940Insts) {
       SemaRef.targetDiag(TheCall->getExprLoc(),

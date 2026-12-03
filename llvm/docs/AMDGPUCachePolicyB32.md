@@ -22,6 +22,10 @@ The object must be live and aligned to four bytes.
 A load requires four readable bytes.
 A store requires four writable bytes.
 Misaligned calls violate the precondition.
+Sema diagnoses known object-base offsets that prove misalignment.
+It uses the declared object's actual alignment, not a cast pointer type.
+It skips side-effecting expressions and unknown object addresses.
+Unknown alignment remains a caller precondition.
 The compiler does not add a runtime alignment check.
 Loads accept const pointees.
 Stores reject const pointees.
@@ -79,12 +83,22 @@ Source base before this change: `787c45052394e4ddc5a1f2262c317806a5860c3b`.
 Candidate tools: `~/scratch/cache-policy-implementation/build/bin`.
 Released `../bin`, `../lib`, and `BUILD-INFO.txt` remain unchanged.
 
-- Eight new lit files pass. They cover C, HIP, templates, diagnostics, both selectors, MMOs after memory legalization, both register-bank paths, direct IR/bitcode rejection, dead loads, alias dependencies, and distinct policies.
+- Ten new lit files pass. They cover C, HIP, templates, diagnostics, both selectors, MMOs after memory legalization, both register-bank paths, direct IR/bitcode rejection, dead loads, alias dependencies, and distinct policies.
 - The new harness passes 128 object-word checks. It covers all four policies, uniform/divergent addresses, O0/O2/O3, and real linker LTO. It tests both selectors. GlobalISel fallback is disabled.
 - The harness passes 40 invalid-policy checks. Each backend rejects five invalid values for each operation through both IR and bitcode.
 - GPU correctness passes 32 kernel launches on `AMD Instinct MI210 (gfx90a:sramecc+:xnack-)`. This includes eight kernels per image for SelectionDAG, strict GlobalISel, and both LTO paths. The tests check raw values and the four-byte access range.
 - Seven related existing lit files pass.
 - The old-interface probe passes its 60 SelectionDAG encoding checks. It retains its known SMEM SLC/SCC loss, unsupported raw-DLC loss, and uniform non-temporal limitation. It does not test the new API.
+
+The frontend review fixes also pass namespace-scope load/store `decltype` tests.
+These include dependent and nondependent templates in C++ and HIP.
+Alignment tests cover known offsets 1, 2, and 3, explicit void casts, aligned
+offsets 0 and 4, unknown pointers, weak base alignment, and side effects.
+The first independent review reproduced the original eight new lit files,
+seven related files, 128 object checks, 40 policy rejections, and 32 supplied
+GPU launches. It also passed 16 extra GPU launches with unique input words
+and a nonzero source offset. Those independent results remain valid evidence
+for the unchanged backend. The frontend fixes still need independent review.
 
 The full old strict-GlobalISel baseline still has the previously recorded unrelated
 `lds_base_0` failure in `AMDGPURegBankLegalizeHelper.cpp:2346`.
@@ -112,6 +126,7 @@ ninja -C "$W/build" -j20 clang llc opt llvm-as llvm-dis llvm-objdump \
   llvm-mc llvm-readelf llvm-link lld llvm-config FileCheck count not split-file
 "$B/llvm-lit" -sv clang/test/CodeGen/amdgpu-global-cache-b32* \
   clang/test/Sema/amdgpu-global-cache-b32*.c \
+  clang/test/SemaCXX/amdgpu-global-cache-b32-type-query.cpp \
   llvm/test/CodeGen/AMDGPU/global-cache-b32*.ll \
   llvm/test/CodeGen/AMDGPU/GlobalISel/global-cache-b32-regbank.mir \
   llvm/test/Transforms/InstCombine/AMDGPU/global-cache-b32.ll

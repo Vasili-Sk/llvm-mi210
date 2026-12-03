@@ -98,7 +98,9 @@ takes (pointer, unsigned_bits, policy). Policy must be an integer constant:
 The pointer must use address space 0 or 1. Pointers to object storage passed as
 ``void *`` are also accepted. An address-space-0 pointer must point to global
 memory. The access requires four-byte alignment and four accessible
-bytes in a live object. Loads accept const objects. Stores reject const objects.
+bytes in a live object. Known object-base offsets that prove misalignment are
+diagnosed. Unknown alignment remains a caller precondition. No runtime check
+is added. Loads accept const objects. Stores reject const objects.
 Both operations reject volatile and atomic objects. They transfer raw bits and
 do not impose an integer effective type. Use bit-preserving conversions for
 float or signed wrappers.
