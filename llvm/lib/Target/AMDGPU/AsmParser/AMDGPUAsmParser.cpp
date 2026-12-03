@@ -1389,7 +1389,7 @@ class AMDGPUAsmParser : public MCTargetAsmParser {
   SmallPtrSet<const MCSymbol *, 8> AMDHSAKernelSymbols;
 
   // A marked gfx90a read from a freshly direct-written LDS slot must be
-  // followed by one more DS read before its result is consumed.
+  // followed by one more DS operation before its result is consumed.
   enum class GFX90ADirectLDSHazardPolicy {
     Automatic,
     Manual,
@@ -7327,8 +7327,8 @@ void AMDGPUAsmParser::resolveGFX90ADirectLDSHazard(MCStreamer &Out,
     // moved value is then wrong.
     const unsigned PendingOpc = GFX90APendingDSRead.getOpcode();
     int OffIdx = AMDGPU::getNamedOperandIdx(PendingOpc, AMDGPU::OpName::offset);
-    int GdsIdx = AMDGPU::getNamedOperandIdx(PendingOpc, AMDGPU::OpName::gds);
-    assert(OffIdx >= 0 && GdsIdx >= 0 &&
+    int GDSIdx = AMDGPU::getNamedOperandIdx(PendingOpc, AMDGPU::OpName::gds);
+    assert(OffIdx >= 0 && GDSIdx >= 0 &&
            "marked ds_read_b32 must carry offset and gds operands");
     MCInst DummyRead;
     DummyRead.setOpcode(AMDGPU::DS_READ_B32_vi);
@@ -7336,7 +7336,7 @@ void AMDGPUAsmParser::resolveGFX90ADirectLDSHazard(MCStreamer &Out,
     DummyRead.addOperand(MCOperand::createReg(GFX90ADummyVGPR));
     DummyRead.addOperand(MCOperand::createReg(GFX90APendingDSReadAddr));
     DummyRead.addOperand(GFX90APendingDSRead.getOperand(OffIdx));
-    DummyRead.addOperand(GFX90APendingDSRead.getOperand(GdsIdx));
+    DummyRead.addOperand(GFX90APendingDSRead.getOperand(GDSIdx));
     Out.emitInstruction(DummyRead, getSTI());
     OpcodeStream.push_back(DummyRead.getOpcode());
 

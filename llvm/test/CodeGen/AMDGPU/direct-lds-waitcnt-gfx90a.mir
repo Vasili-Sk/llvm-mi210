@@ -255,3 +255,124 @@ body: |
     $vgpr4 = V_ADD_U32_e32 $vgpr2, $vgpr5, implicit $exec
     S_ENDPGM 0
 ...
+
+# ds_read2_b32 defines a tuple. A write to one half leaves the other half live,
+# so the repair must run before the write and must not restore over it.
+---
+name: read2_partial_destination_overwritten
+tracksRegLiveness: true
+body: |
+  ; CHECK-LABEL: name: read2_partial_destination_overwritten
+  ; CHECK: $vgpr[[SCRATCH:[0-9]+]] = V_MOV_B32_e32 $vgpr1
+  ; CHECK: $vgpr2_vgpr3 = DS_READ2_B32_gfx9 $vgpr1, 2, 5, 0
+  ; CHECK-NEXT: S_WAITCNT .Lgkmcnt_0
+  ; CHECK-NEXT: $vgpr2_vgpr3 = DS_READ2_B32_gfx9 $vgpr[[SCRATCH]], 2, 5, 0
+  ; CHECK-NEXT: S_WAITCNT .Lgkmcnt_0
+  ; CHECK-NEXT: $vgpr2 = V_MOV_B32_e32 123
+  ; CHECK-NEXT: $vgpr5 = V_ADD_U32_e32 $vgpr3, $vgpr4
+  bb.0:
+    liveins: $sgpr0_sgpr1, $vgpr0, $vgpr1, $vgpr4
+    GLOBAL_LOAD_LDS_DWORDX4_SADDR $sgpr0_sgpr1, $vgpr0, 0, 0, 0, implicit $m0, implicit $exec :: (load (s128) from `ptr addrspace(1) poison`), (store (s128) into `ptr addrspace(3) poison`)
+    $vgpr2_vgpr3 = DS_READ2_B32_gfx9 $vgpr1, 2, 5, 0, implicit $exec :: (load (s64) from `ptr addrspace(3) poison`)
+    $vgpr2 = V_MOV_B32_e32 123, implicit $exec
+    $vgpr5 = V_ADD_U32_e32 $vgpr3, $vgpr4, implicit $exec
+    S_ENDPGM 0
+...
+
+# The repair of a read pair keeps both offsets.
+---
+name: read2_nonzero_offsets
+tracksRegLiveness: true
+body: |
+  ; CHECK-LABEL: name: read2_nonzero_offsets
+  ; CHECK: $vgpr[[SCRATCH:[0-9]+]] = V_MOV_B32_e32 $vgpr1
+  ; CHECK: $vgpr2_vgpr3 = DS_READ2_B32_gfx9 $vgpr1, 6, 7, 0
+  ; CHECK: $vgpr2_vgpr3 = DS_READ2_B32_gfx9 $vgpr[[SCRATCH]], 6, 7, 0
+  bb.0:
+    liveins: $sgpr0_sgpr1, $vgpr0, $vgpr1, $vgpr4
+    GLOBAL_LOAD_LDS_DWORDX4_SADDR $sgpr0_sgpr1, $vgpr0, 0, 0, 0, implicit $m0, implicit $exec :: (load (s128) from `ptr addrspace(1) poison`), (store (s128) into `ptr addrspace(3) poison`)
+    $vgpr2_vgpr3 = DS_READ2_B32_gfx9 $vgpr1, 6, 7, 0, implicit $exec :: (load (s64) from `ptr addrspace(3) poison`)
+    $vgpr5 = V_ADD_U32_e32 $vgpr2, $vgpr3, implicit $exec
+    S_ENDPGM 0
+...
+
+# s_and_saveexec_b64 defines EXEC implicitly. The repair must run before it.
+---
+name: implicit_exec_definition_closes_before
+tracksRegLiveness: true
+body: |
+  ; CHECK-LABEL: name: implicit_exec_definition_closes_before
+  ; CHECK: $vgpr[[SCRATCH:[0-9]+]] = V_MOV_B32_e32 $vgpr1
+  ; CHECK-NEXT: S_WAITCNT .Vmcnt_0
+  ; CHECK-NEXT: $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0
+  ; CHECK-NEXT: $vgpr[[SCRATCH]] = DS_READ_B32_gfx9 $vgpr[[SCRATCH]], 4, 0
+  ; CHECK-NEXT: S_WAITCNT .Lgkmcnt_0
+  ; CHECK-NEXT: $vgpr2 = V_MOV_B32_e32 $vgpr[[SCRATCH]]
+  ; CHECK-NEXT: $exec = S_AND_SAVEEXEC_B64
+  bb.0:
+    liveins: $sgpr0_sgpr1, $sgpr2_sgpr3, $vgpr0, $vgpr1, $vgpr4, $exec
+    GLOBAL_LOAD_LDS_DWORDX4_SADDR $sgpr0_sgpr1, $vgpr0, 0, 0, 0, implicit $m0, implicit $exec :: (load (s128) from `ptr addrspace(1) poison`), (store (s128) into `ptr addrspace(3) poison`)
+    $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0, implicit $exec :: (load (s32) from `ptr addrspace(3) poison` + 4)
+    $exec = S_AND_SAVEEXEC_B64 $sgpr2_sgpr3, implicit-def $scc, implicit $exec
+    $vgpr3 = V_ADD_U32_e32 $vgpr2, $vgpr4, implicit $exec
+    S_ENDPGM 0
+...
+
+# An ordinary VALU instruction reads EXEC but does not change it. It must not
+# close the window.
+---
+name: valu_exec_use_does_not_close
+tracksRegLiveness: true
+body: |
+  ; CHECK-LABEL: name: valu_exec_use_does_not_close
+  ; CHECK: $vgpr[[SCRATCH:[0-9]+]] = V_MOV_B32_e32 $vgpr1
+  ; CHECK: $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0
+  ; CHECK-NEXT: $vgpr6 = V_ADD_U32_e32 $vgpr4, $vgpr5
+  ; CHECK-NEXT: $vgpr[[SCRATCH]] = DS_READ_B32_gfx9 $vgpr[[SCRATCH]], 4, 0
+  bb.0:
+    liveins: $sgpr0_sgpr1, $vgpr0, $vgpr1, $vgpr4, $vgpr5
+    GLOBAL_LOAD_LDS_DWORDX4_SADDR $sgpr0_sgpr1, $vgpr0, 0, 0, 0, implicit $m0, implicit $exec :: (load (s128) from `ptr addrspace(1) poison`), (store (s128) into `ptr addrspace(3) poison`)
+    $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0, implicit $exec :: (load (s32) from `ptr addrspace(3) poison` + 4)
+    $vgpr6 = V_ADD_U32_e32 $vgpr4, $vgpr5, implicit $exec
+    $vgpr3 = V_ADD_U32_e32 $vgpr2, $vgpr4, implicit $exec
+    S_ENDPGM 0
+...
+
+# One instruction that changes EXEC and rewrites the destination closes with a
+# repair, and the rewrite then takes effect.
+---
+name: exec_change_and_destination_def
+tracksRegLiveness: true
+body: |
+  ; CHECK-LABEL: name: exec_change_and_destination_def
+  ; CHECK: $vgpr[[SCRATCH:[0-9]+]] = V_MOV_B32_e32 $vgpr1
+  ; CHECK: $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0
+  ; CHECK-NEXT: $vgpr[[SCRATCH]] = DS_READ_B32_gfx9 $vgpr[[SCRATCH]], 4, 0
+  ; CHECK-NEXT: S_WAITCNT .Lgkmcnt_0
+  ; CHECK-NEXT: $vgpr2 = V_MOV_B32_e32 $vgpr[[SCRATCH]]
+  ; CHECK-NEXT: $vgpr2 = V_MOV_B32_e32 7, implicit $exec, implicit-def $exec
+  bb.0:
+    liveins: $sgpr0_sgpr1, $vgpr0, $vgpr1, $vgpr4, $exec
+    GLOBAL_LOAD_LDS_DWORDX4_SADDR $sgpr0_sgpr1, $vgpr0, 0, 0, 0, implicit $m0, implicit $exec :: (load (s128) from `ptr addrspace(1) poison`), (store (s128) into `ptr addrspace(3) poison`)
+    $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0, implicit $exec :: (load (s32) from `ptr addrspace(3) poison` + 4)
+    $vgpr2 = V_MOV_B32_e32 7, implicit $exec, implicit-def $exec
+    $vgpr3 = V_ADD_U32_e32 $vgpr2, $vgpr4, implicit $exec
+    S_ENDPGM 0
+...
+
+# The repaired read keeps the memory properties of the original read.
+---
+name: volatile_read_clone
+tracksRegLiveness: true
+body: |
+  ; CHECK-LABEL: name: volatile_read_clone
+  ; CHECK: $vgpr[[SCRATCH:[0-9]+]] = V_MOV_B32_e32 $vgpr1
+  ; CHECK: $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0, implicit $exec :: (volatile load (s32)
+  ; CHECK: $vgpr[[SCRATCH]] = DS_READ_B32_gfx9 $vgpr[[SCRATCH]], 4, 0, implicit $exec :: (volatile load (s32)
+  bb.0:
+    liveins: $sgpr0_sgpr1, $vgpr0, $vgpr1, $vgpr4
+    GLOBAL_LOAD_LDS_DWORDX4_SADDR $sgpr0_sgpr1, $vgpr0, 0, 0, 0, implicit $m0, implicit $exec :: (load (s128) from `ptr addrspace(1) poison`), (store (s128) into `ptr addrspace(3) poison`)
+    $vgpr2 = DS_READ_B32_gfx9 $vgpr1, 4, 0, implicit $exec :: (volatile load (s32) from `ptr addrspace(3) poison` + 4)
+    $vgpr3 = V_ADD_U32_e32 $vgpr2, $vgpr4, implicit $exec
+    S_ENDPGM 0
+...

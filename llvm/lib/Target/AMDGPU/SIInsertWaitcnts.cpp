@@ -3623,7 +3623,7 @@ bool SIInsertWaitcnts::fixGFX90ADirectLDSReadHazards() {
     }
 
     // The repaired read must address the same LDS word as the original read.
-    // Copy the offset and the gds flag; a hard-coded zero reads another slot.
+    // Copy the offset and the gds flag; a zero offset reads another slot.
     const MachineOperand *Offset =
         TII.getNamedOperand(*PendingRead, AMDGPU::OpName::offset);
     const MachineOperand *GDS =
@@ -3633,7 +3633,8 @@ bool SIInsertWaitcnts::fixGFX90ADirectLDSReadHazards() {
 
     const MachineOperand *DstOp =
         TII.getNamedOperand(*PendingRead, AMDGPU::OpName::vdst);
-    assert(DstOp && DstOp->isReg() && "ds_read_b32 must define its destination");
+    assert(DstOp && DstOp->isReg() &&
+           "ds_read_b32 must define its destination");
     MCRegister Dst = DstOp->getReg().asMCReg();
 
     auto Dummy =
@@ -3652,6 +3653,13 @@ bool SIInsertWaitcnts::fixGFX90ADirectLDSReadHazards() {
     MachineInstr *PendingRead = nullptr;
     SmallVector<Register, 4> PendingDefs;
 
+    auto ClearPending = [&]() {
+      RemoveAll(Active, PendingLoads);
+      PendingLoads.clear();
+      PendingRead = nullptr;
+      PendingDefs.clear();
+    };
+
     for (MachineInstr &MI : make_early_inc_range(MBB)) {
       if (MI.isMetaInstruction())
         continue;
@@ -3661,45 +3669,47 @@ bool SIInsertWaitcnts::fixGFX90ADirectLDSReadHazards() {
       const bool DSRead = IsDSRead(MI);
 
       if (!PendingLoads.empty()) {
+        // Decide what this instruction means for the pending read. A read is
+        // repaired first. A write without a read either makes the pending value
+        // dead (full definition) or hides behind a value that is still needed
+        // by another part of the destination (partial definition).
         bool ConsumesPending = false;
-        bool OverwritesPending = false;
+        bool FullOverwrite = false;
+        bool PartialOverwrite = false;
         for (Register Reg : PendingDefs) {
           if (MI.readsRegister(Reg, &TRI))
             ConsumesPending = true;
-          if (MI.definesRegister(Reg, &TRI))
-            OverwritesPending = true;
+          else if (MI.definesRegister(Reg, &TRI))
+            FullOverwrite = true;
+          else if (MI.modifiesRegister(Reg, &TRI))
+            PartialOverwrite = true;
         }
         const MachineOperand *PendingAddr =
             TII.getNamedOperand(*PendingRead, AMDGPU::OpName::addr);
         assert(PendingAddr && PendingAddr->isReg());
-        // A rewrite of the read address or of EXEC invalidates the pending read
-        // before it can be repaired. Close the window first.
+        // The repair saves the address, but the original read already used the
+        // live register. Close before the rewrite.
         const bool OverwritesPendingAddr =
             MI.modifiesRegister(PendingAddr->getReg(), &TRI);
         const bool ChangesExec = MI.modifiesRegister(AMDGPU::EXEC, &TRI) ||
                                  MI.modifiesRegister(AMDGPU::EXEC_LO, &TRI);
-        const bool MustClose = DirectLDSLoad || MI.isTerminator() ||
-                               ConsumesPending || OverwritesPendingAddr ||
-                               ChangesExec;
+        const bool NeedsRepair = ConsumesPending || PartialOverwrite ||
+                                 OverwritesPendingAddr || ChangesExec ||
+                                 DirectLDSLoad || MI.isTerminator();
 
-        if (DSOp || MustClose) {
-          if (!DSOp || ConsumesPending || OverwritesPendingAddr || ChangesExec) {
-            InsertDummyRead(MBB, MI.getIterator(), PendingRead,
-                            MI.getDebugLoc());
-            Modified = true;
-          }
-          RemoveAll(Active, PendingLoads);
-          PendingLoads.clear();
-          PendingRead = nullptr;
-          PendingDefs.clear();
-        } else if (OverwritesPending) {
-          // No consumer can observe the pending result: the instruction rewrites
-          // it without reading it. Drop it instead of repairing over the new
-          // value.
-          RemoveAll(Active, PendingLoads);
-          PendingLoads.clear();
-          PendingRead = nullptr;
-          PendingDefs.clear();
+        if (NeedsRepair) {
+          InsertDummyRead(MBB, MI.getIterator(), PendingRead,
+                          MI.getDebugLoc());
+          Modified = true;
+          ClearPending();
+        } else if (DSOp) {
+          // One more DS operation satisfies the hardware rule on its own.
+          ClearPending();
+        } else if (FullOverwrite) {
+          // No consumer can observe the pending result: the instruction
+          // rewrites it without reading it. Drop it instead of repairing over
+          // the new value.
+          ClearPending();
         }
       }
 
