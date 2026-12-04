@@ -157,14 +157,7 @@ satisfy the rule and `manual` warns when nothing does.
 `AMDGPUAutoDirectLDS` rewrites proven staged LDS tiles into direct loads. All
 three flags are hidden and off by default.
 
-## 8. Internal, not user-facing
-
-`llvm.amdgcn.gfx90a.as8.global.load.lds.x4` moves 16 bytes per lane from HBM to
-LDS through an AS8 buffer descriptor. It is LLVM IR only: no builtin, no caller
-in `AMDGPUAutoDirectLDS`, SelectionDAG only, and the caller must prove every
-precondition. Details: `llvm/docs/AMDGPUAS8DirectLDSPrototype.md`.
-
-## 9. Documentation
+## 8. Documentation
 
 | File | Topic |
 |---|---|
@@ -173,6 +166,4 @@ precondition. Details: `llvm/docs/AMDGPUAS8DirectLDSPrototype.md`.
 | `llvm/docs/AMDGPUCachePolicyB32.md` | b32 policy builtins |
 | `llvm/docs/AMDGPUCachePolicyWidths.md` | all widths and alignment evidence |
 | `llvm/docs/AMDGPUCachePolicyValidation.md` | validation rules |
-| `llvm/docs/AMDGPUAS8DirectLDSPrototype.md` | AS8 x4 prototype mechanism |
-| `llvm/docs/AMDGPUAS8B1CPUIntegration.md` | gated AS8 B1 caller path |
 | `undocumented.md` | MI210 instructions absent from the ISA manual |
