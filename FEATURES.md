@@ -43,12 +43,8 @@ Names: `__builtin_amdgcn_global_load_cache_b8`, `__builtin_amdgcn_global_load_ca
 `__builtin_amdgcn_global_load_cache_b96`, `__builtin_amdgcn_global_load_cache_b128`,
 plus the same six with `store` instead of `load`.
 
-Allowed policy argument, all four compile:
-`__AMDCACHE(L1_NORMAL, L2_NORMAL)`,
-`__AMDCACHE(L1_NO_REUSE, L2_NORMAL)`,
-`__AMDCACHE(L1_NORMAL, L2_STREAM)`,
-`__AMDCACHE(L1_NO_REUSE, L2_STREAM)`.
-Section 4 lists the macro.
+Allowed policy: `L1=* L2=*`, written through
+`__AMDCACHE(<L1 token>, <L2 token>)`. Section 4 lists the macro.
 
 | Rule | Behavior |
 |---|---|
@@ -76,29 +72,21 @@ checked on `gfx90a`. A bad bit is a compile error, for example
 `gfx90a cache policy has unsupported bits for s_buffer_load_i32`. The check runs
 only when the target cpu is `gfx90a`.
 
-Policy bits: `GLC` 1, `SLC` 2, `SWZ` 8, `SCC` 16, volatile `0x80000000`.
-The added macro covers only the `GLC` and `SLC` pair:
-
-| Macro | Hardware bits |
-|---|---|
-| `__AMDCACHE(L1_NORMAL, L2_NORMAL)` | none |
-| `__AMDCACHE(L1_NO_REUSE, L2_NORMAL)` | `GLC` |
-| `__AMDCACHE(L1_NORMAL, L2_STREAM)` | `SLC` |
-| `__AMDCACHE(L1_NO_REUSE, L2_STREAM)` | `GLC` + `SLC` |
-
-`SWZ`, `SCC`, and the volatile bit have no macro spelling. Write them as raw
-bits in the policy argument, alone or added to a macro result.
+Policy notation. `__AMDCACHE(L1, L2)` sets `L1_NORMAL` (no bit) or
+`L1_NO_REUSE` (`GLC`), and `L2_NORMAL` (no bit) or `L2_STREAM` (`SLC`). A `*`
+below means either token. `+SWZ`, `+SCC`, `+VOL` are the raw bits 8, 16, and
+`0x80000000`; they have no macro spelling and are added to the macro result.
 
 | Family | Builtins | Allowed policy |
 |---|---|---|
-| MTBUF scalar | `s_buffer_load_i8`, `_u8`, `_i16`, `_u16`, `_i32`, `_f16`, `_f32`, and the `v2`, `v3`, `v4`, `v8`, `v16` forms — 23 names | `__AMDCACHE(L1_NO_REUSE, L2_NORMAL)` only |
-| MUBUF raw | `raw_buffer_load_b{8,16,32,64,96,128}`, `raw_buffer_store_b{8,16,32,64,96,128}`, `raw_buffer_{load,store}_format_v4f{16,32}` — 16 names | `L1_NORMAL` or `L1_NO_REUSE`, with `L2_NORMAL` or `L2_STREAM`; plus `SWZ` 8, `SCC` 16, volatile |
-| MUBUF struct format | `struct_buffer_{load,store}_format_v4f{16,32}` — 4 names | `L1_NORMAL` or `L1_NO_REUSE`, with `L2_NORMAL` or `L2_STREAM`; plus `SWZ` 8, `SCC` 16, volatile |
-| MUBUF atomics | `raw_ptr_buffer_atomic_{add_i32,fadd_f32,fadd_f64,fadd_v2f16,fmin_f32,fmin_f64,fmax_f32,fmax_f64}` — 8 names | `L1_NORMAL` required, `L1_NO_REUSE` rejected; `L2_NORMAL` or `L2_STREAM`; plus `SWZ` 8, `SCC` 16, volatile |
-| Buffer to LDS | `raw_ptr_buffer_load_lds`, `raw_ptr_buffer_load_async_lds`, `struct_ptr_buffer_load_lds`, `struct_ptr_buffer_load_async_lds` — 4 names | any `L1_*` with any `L2_*`; plus `SWZ` 8, `SCC` 16, volatile |
-| Generic to LDS | `load_to_lds`, `load_async_to_lds` | any `L1_*` with any `L2_*`; plus `SCC` 16 and volatile; `SWZ` 8 only for an address-space 7 source; address space 9 is rejected with `gfx90a load to LDS does not support address space 9` |
-| Direct to LDS | `global_load_lds`, `global_load_lds_base`, `global_load_async_lds` | any `L1_*` with any `L2_*`; plus `SCC` 16 and volatile |
-| Image | 118 `image_*` builtins, except the 5 `image_bvh_*` forms | any `L1_*` with any `L2_*`; plus `SCC` 16 and volatile |
+| MTBUF scalar | `s_buffer_load_i8`, `_u8`, `_i16`, `_u16`, `_i32`, `_f16`, `_f32`, and the `v2`, `v3`, `v4`, `v8`, `v16` forms — 23 names | `L1=NO_REUSE L2=NORMAL` |
+| MUBUF raw | `raw_buffer_load_b{8,16,32,64,96,128}`, `raw_buffer_store_b{8,16,32,64,96,128}`, `raw_buffer_{load,store}_format_v4f{16,32}` — 16 names | `L1=* L2=* +SWZ +SCC +VOL` |
+| MUBUF struct format | `struct_buffer_{load,store}_format_v4f{16,32}` — 4 names | `L1=* L2=* +SWZ +SCC +VOL` |
+| MUBUF atomics | `raw_ptr_buffer_atomic_{add_i32,fadd_f32,fadd_f64,fadd_v2f16,fmin_f32,fmin_f64,fmax_f32,fmax_f64}` — 8 names | `L1=NORMAL L2=* +SWZ +SCC +VOL` |
+| Buffer to LDS | `raw_ptr_buffer_load_lds`, `raw_ptr_buffer_load_async_lds`, `struct_ptr_buffer_load_lds`, `struct_ptr_buffer_load_async_lds` — 4 names | `L1=* L2=* +SWZ +SCC +VOL` |
+| Generic to LDS | `load_to_lds`, `load_async_to_lds` | `L1=* L2=* +SCC +VOL`; `SWZ` only for an address-space 7 source; address space 9 is rejected |
+| Direct to LDS | `global_load_lds`, `global_load_lds_base`, `global_load_async_lds` | `L1=* L2=* +SCC +VOL` |
+| Image | 118 `image_*` builtins, except the 5 `image_bvh_*` forms | `L1=* L2=* +SCC +VOL` |
 | Any other builtin | not checked | — |
 
 The policy argument must stay a constant expression. All names carry the
