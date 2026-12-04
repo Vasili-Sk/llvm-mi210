@@ -34,9 +34,8 @@ index: size 4 gives `w = n`, a linear and byte-exact image. Size 8 gives
 `w = 16*(n>>3) + (n&7) + 8*j`. Size 12 and 16 give
 `w = 16*(n>>2) + (n&3) + 4*bitswap2(j)` with `bitswap2(j) = ((j&1)<<1) | (j>>1)`, so a
 lane's bytes are scattered over a 1024-byte wavefront footprint, not written
-contiguously. A consumer that expects a linear image reads the wrong bytes:
-279 552 of 425 984 differ. Read the same layout back, or use the base form with
-lane-uniform data.
+contiguously. A consumer that reads the tile as a linear image sees 279 552 of
+425 984 bytes wrong.
 
 | Measurement, one wavefront per CU unless stated | Result |
 |---|---|
@@ -51,12 +50,11 @@ lane-uniform data.
 | `ds_write_b32` then dependent `ds_read_b32`, same address | 45.7 ns, 78 cycles |
 | LDS copy `ds_read_b128` to `ds_write_b128`, 8 wavefronts per CU | 73.9 GB/s per CU, 7688 GB/s chip-wide |
 
-One wavefront per CU reaches 841 GB/s of the about 1500 GB/s this card delivers, so a
-direct-to-LDS producer needs at least four wavefronts per CU. At four wavefronts the
-direct path is 52 % faster than the register path and uses no vector registers for the
-data. The LDS copy figure is a loop-structure result, not an LDS peak: every pass
-carries an `s_waitcnt`, and 73.9 GB/s per CU is about a third of the 128 bytes per
-CU-cycle LDS port.
+At 1 wavefront per CU the direct path measures 841 GB/s from HBM and the register path
+799 GB/s. At 4 wavefronts per CU they measure 1540 GB/s and 1010 GB/s. At 8 wavefronts
+per CU they measure 1303 GB/s and 1090 GB/s. The direct path uses no vector registers
+for the data. The LDS copy numbers come from a loop that carries an `s_waitcnt` in
+every pass; they are not an LDS peak measurement.
 
 Known limitation. A function that holds both a direct global-to-LDS load and a
 sub-word LDS read (`ds_read_u8` or `ds_read_u16`) stops the compiler with
@@ -125,7 +123,7 @@ or synchronization time sits inside any number. The HBM rows also match
 | 2 MB | 8 | 1370 GB/s | 1418 GB/s | 1298 GB/s | memory |
 | 4 MB | 16 | 1333 GB/s | 1326 GB/s | 1258 GB/s | memory |
 
-Three rules follow.
+Three measured points.
 
 1. `L1_NO_REUSE` gives up the L1 hit. On data that fits L1 the cost is 63 % at 4
    wavefronts per CU (9891 GB/s down to 3626 GB/s) and 60 % at 8 wavefronts per CU
@@ -138,29 +136,20 @@ Three rules follow.
 
 No shape in this measurement ran faster with the no-reuse bits. The largest apparent
 gain is 2.0 % (4502 GB/s against 4413 GB/s at 32 KB per CU and 16 wavefronts per CU),
-inside the run-to-run scatter. Marking a read-once stream therefore buys nothing
-measurable on this card, while the same bits on reused data cost a large part of the
-bandwidth.
+inside the run-to-run scatter.
 
-| Data pattern | Policy |
-|---|---|
-| read once per kernel | default is safe; no measured benefit for `L1_NO_REUSE` or `L2_STREAM` |
-| read more than once | never set `L1_NO_REUSE` or `L2_STREAM`: measured cost 60 % to 63 % at L1 size, 20 % to 30 % at L2 size |
+A loop that keeps only two loads in flight per lane measures 963 GB/s from memory; the
+same loop with eight independent loads measures 1310 GB/s to 1342 GB/s.
 
-Read bandwidth is set by bytes in flight before anything else. A loop that keeps only
-two loads in flight per lane reaches 963 GB/s from memory; the same loop with eight
-independent loads reaches 1310 GB/s to 1342 GB/s.
-
-The memory rate also needs a long window. The ladder reads 1333 GB/s inside its
-1.6 ms to 2.2 ms window, and every launch carries about 194 microseconds of fixed
-cost. The same shape, measured with more passes inside one launch:
+The ladder measures 1333 GB/s inside its 1.6 ms to 2.2 ms window. The passes-per-launch
+fit below leaves about 194 microseconds of fixed cost per launch. The same shape,
+measured with more passes inside one launch:
 
 | Passes per launch | 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Rate | 975 GB/s | 1113 GB/s | 1287 GB/s | 1429 GB/s | 1531 GB/s | 1619 GB/s | 1646 GB/s | 1684 GB/s |
 
-That is a window effect, not heat. Temperature was read in the same process, before
-and after every timed launch:
+Temperature was read in the same process, before and after every timed launch:
 
 | Case | Memory temp | HBM temps | Rate |
 |---|---|---|---|
@@ -168,10 +157,9 @@ and after every timed launch:
 | 8 launches back to back, 20 s | 43 C to 46 C | 44 C to 46 C | 1422 GB/s to 1427 GB/s |
 | 3 launches of 33 s each | 43 C to 54 C | 41 C to 46 C | 1655 GB/s to 1687 GB/s |
 
-The card stays in its cool band. Plan with about 1500 GB/s for a memory read stream:
-the sustained long-window rate is 1.42 TB/s to 1.69 TB/s against a 1.6 TB/s nominal
-rating, and a single short pass pays about 194 microseconds before it reaches any of
-that rate.
+Memory temperature stayed between 42 C and 54 C and HBM between 40 C and 46 C during
+these runs. The sustained long-window rate is 1.42 TB/s to 1.69 TB/s, counted as TCP
+counter bytes per kernel window, against a 1.6 TB/s nominal rating.
 
 Measured latency of each level. Dependent pointer chase: every hop uses the address the
 previous load returned, one wavefront per CU, so nothing hides the time. One round is
@@ -190,18 +178,13 @@ pinned at 1700 MHz on this card, so cycles = ns x 1.7. Harness:
 
 - L1 round: about 94 ns, about 160 cycles. L2 round: 190 ns to 219 ns, 321 to 372
   cycles. Memory round: 337 ns to 356 ns, 573 to 605 cycles.
-- A memory read costs about 6 times an L1 read.
-- `L1_NO_REUSE` on L1-resident data turns a 95 ns round into a 172 ns round, which is
-  the L2 number. That is the mechanism behind the bandwidth cost above.
-- `L2_STREAM` shortens the L2 round here, 189.0 ns against 218.5 ns, while it costs
-  bandwidth on re-read data. Latency and bandwidth do not move together.
+- `L1_NO_REUSE` on L1-resident data turns a 95.3 ns round into a 172.0 ns round.
+- `L2_STREAM` shortens the L2 round, 189.0 ns against 218.5 ns.
 
-Latency is not what limits a bandwidth kernel; overlap is. With 8 independent chains
-per lane the cost per issued load falls to 18.5 ns, 31 cycles, from L1, 45 ns, 77
-cycles, from L2, and 54 ns, 92 cycles, from memory, at one wavefront per CU. At 8
-wavefronts per CU the same measurements are 79 ns to 94 ns, 134 to 160 cycles, because
-the wavefronts share the CU. A kernel needs about 8 loads in flight per lane to pay for
-memory latency.
+With 8 independent chains per lane the cost per issued load is 18.5 ns, 31 cycles,
+from L1, 45 ns, 77 cycles, from L2, and 54 ns, 92 cycles, from memory, at one wavefront
+per CU. At 8 wavefronts per CU the same measurements are 79 ns to 94 ns, 134 to 160
+cycles.
 
 What the policy bits mean on gfx90a. `L1_NO_REUSE` sets `GLC` on the load: the load
 misses L1 and fetches from L2, and the line does not persist in L1 across wavefronts.
