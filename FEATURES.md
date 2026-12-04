@@ -105,9 +105,14 @@ void bad(__amdgpu_buffer_rsrc_t r) {
 
 ## 4. Preprocessor macros
 
-`__AMDCACHE(l1, l2)` ORs two token bits: `L1_NO_REUSE` 1 (`GLC`),
-`L2_STREAM` 2 (`SLC`). Predefined for C, C++, and HIP device code on gfx90a
-only.
+| Macro | Value | Bits |
+|---|---:|---|
+| `__AMDCACHE(L1_NORMAL, L2_NORMAL)` | 0 | none |
+| `__AMDCACHE(L1_NO_REUSE, L2_NORMAL)` | 1 | `GLC` |
+| `__AMDCACHE(L1_NORMAL, L2_STREAM)` | 2 | `SLC` |
+| `__AMDCACHE(L1_NO_REUSE, L2_STREAM)` | 3 | `GLC` and `SLC` |
+
+Predefined for C, C++, and HIP device code on gfx90a only.
 
 ## 5. First-read hazard repair
 
