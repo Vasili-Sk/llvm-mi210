@@ -107,11 +107,58 @@ bandwidth.
 | read once per kernel | default is safe; no measured benefit for `L1_NO_REUSE` or `L2_STREAM` |
 | read more than once | never set `L1_NO_REUSE` or `L2_STREAM`: measured cost 60 % to 63 % at L1 size, 20 % to 30 % at L2 size |
 
-Read bandwidth here is set by bytes in flight before anything else. A loop that keeps
-only two loads in flight per lane reaches 963 GB/s from memory; the same loop with
-eight independent loads reaches 1310 GB/s to 1342 GB/s, and the best shape measured
-reached 1380 GB/s. This instrument reads 1333 GB/s to 1418 GB/s in the memory region,
-which is 83 % to 89 % of the 1.6 TB/s rating. The remaining gap was not investigated.
+Read bandwidth is set by bytes in flight before anything else. A loop that keeps only
+two loads in flight per lane reaches 963 GB/s from memory; the same loop with eight
+independent loads reaches 1310 GB/s to 1342 GB/s.
+
+The memory rate also needs a long window. The ladder reads 1333 GB/s inside its
+1.6 ms to 2.2 ms window, and every launch carries about 194 microseconds of fixed
+cost. The same shape, measured with more passes inside one launch:
+
+| Passes per launch | 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Rate | 975 GB/s | 1113 GB/s | 1287 GB/s | 1429 GB/s | 1531 GB/s | 1619 GB/s | 1646 GB/s | 1684 GB/s |
+
+That is a window effect, not heat. Temperature was read in the same process, before
+and after every timed launch:
+
+| Case | Memory temp | HBM temps | Rate |
+|---|---|---|---|
+| one pass after 90 s idle | 42 C to 43 C | 40 C to 43 C | 956 GB/s to 974 GB/s |
+| 8 launches back to back, 20 s | 43 C to 46 C | 44 C to 46 C | 1422 GB/s to 1427 GB/s |
+| 3 launches of 33 s each | 43 C to 54 C | 41 C to 46 C | 1655 GB/s to 1687 GB/s |
+
+The card stays in its cool band. Plan with about 1500 GB/s for a memory read stream:
+the sustained long-window rate is 1.42 TB/s to 1.69 TB/s against a 1.6 TB/s nominal
+rating, and a single short pass pays about 194 microseconds before it reaches any of
+that rate.
+
+Measured latency of each level. Dependent pointer chase: every hop uses the address the
+previous load returned, one wavefront per CU, so nothing hides the time. One round is
+that load plus the address rebuild, about 6 VALU instructions, roughly 4 ns to 5 ns of
+the total. The chain footprint selects the level. Harness:
+`llvm/utils/mi210-cache-policy-ladder/lat.hip`.
+
+| Chain footprint per CU | `L1_NORMAL L2_NORMAL` | `L1_NO_REUSE` | `L2_STREAM` | Level |
+|---|---:|---:|---:|---|
+| 2 KB | 93.6 ns | 171.3 ns | 93.6 ns | L1 |
+| 16 KB | 95.3 ns | 172.0 ns | 95.3 ns | L1 full |
+| 64 KB | 218.5 ns | 218.8 ns | 189.0 ns | L2 |
+| 256 KB, 26 MB total | 338.9 ns | 339.1 ns | 297.6 ns | memory |
+| 1 MB, 104 MB total | 338.8 ns | 339.1 ns | 332.3 ns | memory |
+
+- L1 round: about 94 ns. L2 round: 190 ns to 219 ns. Memory round: 337 ns to 356 ns.
+- A memory read costs about 6 times an L1 read.
+- `L1_NO_REUSE` on L1-resident data turns a 95 ns round into a 172 ns round, which is
+  the L2 number. That is the mechanism behind the bandwidth cost above.
+- `L2_STREAM` shortens the L2 round here, 189.0 ns against 218.5 ns, while it costs
+  bandwidth on re-read data. Latency and bandwidth do not move together.
+
+Latency is not what limits a bandwidth kernel; overlap is. With 8 independent chains
+per lane the cost per issued load falls to 18.5 ns from L1, 45 ns from L2, and 54 ns
+from memory, at one wavefront per CU. At 8 wavefronts per CU the same measurements are
+79 ns to 94 ns, because the wavefronts share the CU. A kernel needs about 8 loads in
+flight per lane to pay for memory latency.
 
 What the policy bits mean on gfx90a. `L1_NO_REUSE` sets `GLC` on the load: the load
 misses L1 and fetches from L2, and the line does not persist in L1 across wavefronts.
