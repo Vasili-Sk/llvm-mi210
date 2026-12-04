@@ -43,7 +43,8 @@ Names: `__builtin_amdgcn_global_load_cache_b8`, `__builtin_amdgcn_global_load_ca
 `__builtin_amdgcn_global_load_cache_b96`, `__builtin_amdgcn_global_load_cache_b128`,
 plus the same six with `store` instead of `load`.
 
-Policy values, from `__AMDCACHE(l1, l2)`: 0 default, 1 `GLC`, 2 `SLC`, 3 `GLC|SLC`.
+Policy values come from `__AMDCACHE(l1, l2)`: 0 default, 1 `GLC`, 2 `SLC`,
+3 `GLC|SLC`. Section 4 lists the macro.
 
 | Rule | Behavior |
 |---|---|
@@ -72,17 +73,28 @@ checked on `gfx90a`. A bad bit is a compile error, for example
 only when the target cpu is `gfx90a`.
 
 Policy bits: `GLC` 1, `SLC` 2, `SWZ` 8, `SCC` 16, volatile `0x80000000`.
+The added macro covers only the `GLC` and `SLC` pair:
 
-| Family | Builtins | Allowed policy bits |
+| Macro | Value | Hardware bits |
+|---|---:|---|
+| `__AMDCACHE(L1_NORMAL, L2_NORMAL)` | 0 | none |
+| `__AMDCACHE(L1_NO_REUSE, L2_NORMAL)` | 1 | `GLC` |
+| `__AMDCACHE(L1_NORMAL, L2_STREAM)` | 2 | `SLC` |
+| `__AMDCACHE(L1_NO_REUSE, L2_STREAM)` | 3 | `GLC` + `SLC` |
+
+`SWZ`, `SCC`, and the volatile bit have no macro spelling. Write them as raw
+bits in the policy argument.
+
+| Family | Builtins | Allowed policy |
 |---|---|---|
-| MTBUF scalar | `s_buffer_load_i8`, `_u8`, `_i16`, `_u16`, `_i32`, `_f16`, `_f32`, and the `v2`, `v3`, `v4`, `v8`, `v16` forms — 23 names | `GLC` only |
-| MUBUF raw | `raw_buffer_load_b{8,16,32,64,96,128}`, `raw_buffer_store_b{8,16,32,64,96,128}`, `raw_buffer_{load,store}_format_v4f{16,32}` — 16 names | `GLC`, `SLC`, `SWZ`, `SCC`, volatile |
-| MUBUF struct format | `struct_buffer_{load,store}_format_v4f{16,32}` — 4 names | `GLC`, `SLC`, `SWZ`, `SCC`, volatile |
-| MUBUF atomics | `raw_ptr_buffer_atomic_{add_i32,fadd_f32,fadd_f64,fadd_v2f16,fmin_f32,fmin_f64,fmax_f32,fmax_f64}` — 8 names | `SLC`, `SWZ`, `SCC`, volatile; `GLC` is rejected |
-| Buffer to LDS | `raw_ptr_buffer_load_lds`, `raw_ptr_buffer_load_async_lds`, `struct_ptr_buffer_load_lds`, `struct_ptr_buffer_load_async_lds` — 4 names | `GLC`, `SLC`, `SWZ`, `SCC`, volatile |
-| Generic to LDS | `load_to_lds`, `load_async_to_lds` | `GLC`, `SLC`, `SCC`, volatile; `SWZ` only for an address-space 7 source; address space 9 is rejected with `gfx90a load to LDS does not support address space 9` |
-| Direct to LDS | `global_load_lds`, `global_load_lds_base`, `global_load_async_lds` | `GLC`, `SLC`, `SCC`, volatile |
-| Image | 118 `image_*` builtins, except the 5 `image_bvh_*` forms | `GLC`, `SLC`, `SCC`, volatile |
+| MTBUF scalar | `s_buffer_load_i8`, `_u8`, `_i16`, `_u16`, `_i32`, `_f16`, `_f32`, and the `v2`, `v3`, `v4`, `v8`, `v16` forms — 23 names | only `__AMDCACHE(L1_NO_REUSE, L2_NORMAL)`, value 1 |
+| MUBUF raw | `raw_buffer_load_b{8,16,32,64,96,128}`, `raw_buffer_store_b{8,16,32,64,96,128}`, `raw_buffer_{load,store}_format_v4f{16,32}` — 16 names | macro values 0 to 3, plus `SWZ` 8, `SCC` 16, volatile |
+| MUBUF struct format | `struct_buffer_{load,store}_format_v4f{16,32}` — 4 names | macro values 0 to 3, plus `SWZ` 8, `SCC` 16, volatile |
+| MUBUF atomics | `raw_ptr_buffer_atomic_{add_i32,fadd_f32,fadd_f64,fadd_v2f16,fmin_f32,fmin_f64,fmax_f32,fmax_f64}` — 8 names | macro values 0 and 2 only, plus `SWZ` 8, `SCC` 16, volatile; `GLC` is rejected |
+| Buffer to LDS | `raw_ptr_buffer_load_lds`, `raw_ptr_buffer_load_async_lds`, `struct_ptr_buffer_load_lds`, `struct_ptr_buffer_load_async_lds` — 4 names | macro values 0 to 3, plus `SWZ` 8, `SCC` 16, volatile |
+| Generic to LDS | `load_to_lds`, `load_async_to_lds` | macro values 0 to 3, plus `SCC` 16 and volatile; `SWZ` 8 only for an address-space 7 source; address space 9 is rejected with `gfx90a load to LDS does not support address space 9` |
+| Direct to LDS | `global_load_lds`, `global_load_lds_base`, `global_load_async_lds` | macro values 0 to 3, plus `SCC` 16 and volatile |
+| Image | 118 `image_*` builtins, except the 5 `image_bvh_*` forms | macro values 0 to 3, plus `SCC` 16 and volatile |
 | Any other builtin | not checked | — |
 
 The policy argument must stay a constant expression. All names carry the
@@ -90,14 +102,17 @@ The policy argument must stay a constant expression. All names carry the
 
 ```c
 void ok(__amdgpu_buffer_rsrc_t r, __amdgpu_texture_t img) {
-  __builtin_amdgcn_raw_buffer_load_b32(r, 0, 0, 0x8000001b); // volatile|SCC|SLC|GLC
-  __builtin_amdgcn_s_buffer_load_i32(r, 0, 1);               // GLC
-  __builtin_amdgcn_image_load_2d_f32_i32(1, 0, 0, img, 0, 19);
+  __builtin_amdgcn_raw_buffer_load_b32(r, 0, 0, __AMDCACHE(L1_NO_REUSE, L2_STREAM));
+  __builtin_amdgcn_raw_buffer_store_b32(1, r, 0, 0, 0x80000000 | 16); // volatile + SCC
+  __builtin_amdgcn_s_buffer_load_i32(r, 0, __AMDCACHE(L1_NO_REUSE, L2_NORMAL));
+  (void)__builtin_amdgcn_image_load_2d_f32_i32(1, 0, 0, img, 0, __AMDCACHE(L1_NO_REUSE, L2_STREAM));
 }
 
 void bad(__amdgpu_buffer_rsrc_t r) {
-  __builtin_amdgcn_raw_buffer_load_b32(r, 0, 0, 4);  // error: unsupported bits
-  __builtin_amdgcn_s_buffer_load_i32(r, 0, 2);       // error: SLC is not allowed
+  // error: gfx90a cache policy has unsupported bits for raw_buffer_load_b32
+  __builtin_amdgcn_raw_buffer_load_b32(r, 0, 0, 4);
+  // error: MTBUF takes GLC only
+  __builtin_amdgcn_s_buffer_load_i32(r, 0, __AMDCACHE(L1_NORMAL, L2_STREAM));
 }
 ```
 
