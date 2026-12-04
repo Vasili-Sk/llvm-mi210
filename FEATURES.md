@@ -60,6 +60,64 @@ void copy32(GLOBAL const unsigned *p, GLOBAL unsigned *q) {
 }
 ```
 
+### Measured policy cost on MI210
+
+Measured on this card with this compiler: 104 CU, L1 vector cache 16 KB per CU,
+L2 8 MB, HBM2e. Each kernel re-reads one private slice many times, so the slice
+size selects the cache level in service. Every number is read bandwidth in GB/s,
+mean of 3 repeats. Repeat spread stays under 5 % on every point, median 0.67 %.
+Harness: `llvm/utils/mi210-cache-policy-ladder/`.
+
+| Bytes per CU | Wavefronts per CU | `L1_NORMAL L2_NORMAL` | `L1_NO_REUSE` | `L2_STREAM` | Level in service |
+|---|---|---:|---:|---:|---|
+| 8 KB | 4 | 4492 | 2983 | 4492 | inside L1 |
+| 16 KB | 4 | 4712 | 3118 | 4728 | L1 full |
+| 16 KB | 8 | 7871 | 4373 | 7871 | L1 full |
+| 32 KB | 8 | 3819 | 3803 | 3815 | L1 overflow, L2 |
+| 32 KB | 16 | 4568 | 4564 | 4570 | L2 |
+| 512 KB | 16 | 3939 | — | 3119 | partial L2 hits |
+| 1 MB | 16 | 2488 | — | 1732 | past L2 |
+| 4 MB | 16 | 971 | 972 | 944 | HBM |
+
+Three rules follow.
+
+1. `L1_NO_REUSE` removes the L1 hit. On data that fits L1 the cost is 33.6 % at
+   4 wavefronts per CU and 44.4 % at 8. At 16 KB per CU the default policy
+   reaches 7871 GB/s and `L1_NO_REUSE` reaches 4373 GB/s.
+2. The L1 gain ends at 16 KB per CU. At 32 KB per CU both policies agree within
+   0.4 %. That is the L1 capacity, measured.
+3. `L2_STREAM` removes partial L2 hits. The cost grows with occupancy:
+   −5.4 % at 4 wavefronts per CU, −12.2 % at 8, −20.8 % and −30.4 % at 16.
+   `L1_NO_REUSE` adds nothing to that loss.
+
+What the bits do not buy. A reused set was read next to a much larger read-once
+stream, in both read orders. The policy of the read-once stream moved the
+reused-set rate by less than 1 % in 8 of 10 shapes, and by 2.6 % and 3.2 % in
+the other two, where the sign followed the read order and not the policy. No
+shape in this study ran faster because a read-once stream carried
+`L1_NO_REUSE` or `L2_STREAM`.
+
+| Data pattern | Policy |
+|---|---|
+| read once per kernel | default is safe; the no-reuse bits neither help nor hurt measurably |
+| read more than once | never set `L1_NO_REUSE` or `L2_STREAM`: measured cost 33 % to 44 % at L1 size, 5 % to 30 % at L2 size |
+
+Evidence class.
+
+- Measured here: the table, the ratios, the read-once result. Raw CSV plus two
+  independent verifier reports: `~/evidence/compiler/cache-ladder-number-check-2026-12-05.md`
+  and `~/evidence/compiler/cache-ladder-isa-provenance-2026-12-05.md`.
+- ISA-confirmed, `~/docs-hw/mi200-isa.md`: with `GLC=1` a load "misses the GPU L1
+  and reads from L2", with no L1 persistence across waves (§9.1.10); one
+  wavefront still coalesces, the first lane pulls the 64 B line and the other
+  lanes read from it; `SLC=1` "sets streaming mode in the L2 cache", for
+  non-temporal accesses.
+- Not measured: hit-rate counters, store policy behaviour, and any end-to-end
+  kernel. The HBM line above (971 GB/s at 4 MB per CU) sits below the
+  1506 GB/s anchor in `~/experiments/mi210_facts.md`, because this instrument
+  re-reads with 64-bit addressing and two loads in flight. Use the ratios, not
+  that absolute.
+
 ## 3. Existing buffer and image builtins: gfx90a policy check
 
 The policy argument of the existing buffer, image, and to-LDS builtins is now
