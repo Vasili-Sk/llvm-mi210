@@ -141,9 +141,11 @@ inside the run-to-run scatter.
 A loop that keeps only two loads in flight per lane measures 963 GB/s from memory; the
 same loop with eight independent loads measures 1310 GB/s to 1342 GB/s.
 
-The ladder measures 1333 GB/s inside its 1.6 ms to 2.2 ms window. The passes-per-launch
-fit below leaves about 194 microseconds of fixed cost per launch. The same shape,
-measured with more passes inside one launch:
+The ladder measures 1333 GB/s inside its 1.6 ms to 2.2 ms window. In the ladder below
+the first pass takes 447.4 us and the marginal pass, measured between 64 and 128
+passes, takes 253.1 us: the first pass carries 194.3 us of excess. A single straight
+line over 1 to 128 passes does not fit (RMSE 99.6 us), so this is a ramp, not a fixed
+per-launch cost. The same shape, measured with more passes inside one launch:
 
 | Passes per launch | 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
