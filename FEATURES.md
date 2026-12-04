@@ -75,48 +75,57 @@ Harness: `llvm/utils/mi210-cache-policy-ladder/`.
 | 16 KB | 8 | 7871 | 4373 | 7871 | L1 full |
 | 32 KB | 8 | 3819 | 3803 | 3815 | L1 overflow, L2 |
 | 32 KB | 16 | 4568 | 4564 | 4570 | L2 |
-| 512 KB | 16 | 3939 | — | 3119 | partial L2 hits |
-| 1 MB | 16 | 2488 | — | 1732 | past L2 |
+| 512 KB | 16 | 3939 | 4018 | 3119 | partial L2 hits |
+| 1 MB | 16 | 2488 | 2445 | 1732 | mostly L2 misses |
 | 4 MB | 16 | 971 | 972 | 944 | HBM |
 
 Three rules follow.
 
-1. `L1_NO_REUSE` removes the L1 hit. On data that fits L1 the cost is 33.6 % at
-   4 wavefronts per CU and 44.4 % at 8. At 16 KB per CU the default policy
-   reaches 7871 GB/s and `L1_NO_REUSE` reaches 4373 GB/s.
+1. `L1_NO_REUSE` removes the L1 hit across wavefronts. On data that fits L1 the
+   cost is 33.6 % at 4 wavefronts per CU and 44.4 % at 8. At 16 KB per CU the
+   default policy reaches 7871 GB/s and `L1_NO_REUSE` reaches 4373 GB/s.
 2. The L1 gain ends at 16 KB per CU. At 32 KB per CU both policies agree within
    0.4 %. That is the L1 capacity, measured.
 3. `L2_STREAM` removes partial L2 hits. The cost grows with occupancy:
-   −5.4 % at 4 wavefronts per CU, −12.2 % at 8, −20.8 % and −30.4 % at 16.
-   `L1_NO_REUSE` adds nothing to that loss.
+   −5.4 % at 4 wavefronts per CU (1 MB per CU), −12.2 % at 8 (512 KB), −20.8 %
+   and −30.4 % at 16 (512 KB and 1 MB). `L1_NO_REUSE` adds nothing to that loss.
 
-What the bits do not buy. A reused set was read next to a much larger read-once
-stream, in both read orders. The policy of the read-once stream moved the
-reused-set rate by less than 1 % in 8 of 10 shapes, and by 2.6 % and 3.2 % in
-the other two, where the sign followed the read order and not the policy. No
-shape in this study ran faster because a read-once stream carried
-`L1_NO_REUSE` or `L2_STREAM`.
+Measured benefit: none. The test read one reused set next to a much larger
+read-once stream, and it read the two sets in both orders. The policy of the
+read-once stream changed the reused-set rate by less than 1 % in 8 of 10 shapes.
+The other two shapes gave 2.6 % and 3.2 %. Those two deviations are repeatable,
+not scatter: the sign follows the read order, not the policy. No shape in this
+study ran faster because a read-once stream carried `L1_NO_REUSE` or
+`L2_STREAM`.
 
 | Data pattern | Policy |
 |---|---|
-| read once per kernel | default is safe; the no-reuse bits neither help nor hurt measurably |
+| read once per kernel | default is safe; no measured benefit exists, all four policies sit within 3.1 % at 4 MB per CU |
 | read more than once | never set `L1_NO_REUSE` or `L2_STREAM`: measured cost 33 % to 44 % at L1 size, 5 % to 30 % at L2 size |
 
 Evidence class.
 
-- Measured here: the table, the ratios, the read-once result. Raw CSV plus two
-  independent verifier reports: `~/evidence/compiler/cache-ladder-number-check-2026-12-05.md`
-  and `~/evidence/compiler/cache-ladder-isa-provenance-2026-12-05.md`.
-- ISA-confirmed, `~/docs-hw/mi200-isa.md`: with `GLC=1` a load "misses the GPU L1
-  and reads from L2", with no L1 persistence across waves (§9.1.10); one
-  wavefront still coalesces, the first lane pulls the 64 B line and the other
-  lanes read from it; `SLC=1` "sets streaming mode in the L2 cache", for
-  non-temporal accesses.
+- Measured here: the table, the ratios, the read-once result. The mix result uses
+  3 repeats with the stream read after the reuse set, and 2 repeats with the
+  stream read first. Raw CSV, archived with the sources that produced it:
+  `~/evidence/compiler/cache-ladder-raw-2026-12-05/`. Two independent verifier
+  reports: `~/evidence/compiler/cache-ladder-number-check-2026-12-05.md` and
+  `~/evidence/compiler/cache-ladder-isa-provenance-2026-12-05.md`.
+- Decode-confirmed: every emitted load carries its intended bits. 184 loads
+  across 16 kernels; a policy load differs from the policy-0 form only in bit 16
+  (`glc`) and bit 17 (`slc`).
+- ISA-confirmed, `~/docs-hw/mi200-isa.md`. With `GLC=1` a load "misses the GPU L1
+  and reads from L2" (§9.1.10), and reads do not persist in L1 across
+  wavefronts (§9.1.2 field table). One wavefront still coalesces: the first lane
+  pulls the line and the other lanes read from it (§9.1.10, stated for a 1-byte
+  read of a 64 B-aligned address). `SLC=1` "sets streaming mode in the L2 cache",
+  for non-temporal accesses (§9.1.2). The ISA gives no numeric L2 replacement
+  rule, and it does not document `SLC=1` with `GLC=0`.
 - Not measured: hit-rate counters, store policy behaviour, and any end-to-end
-  kernel. The HBM line above (971 GB/s at 4 MB per CU) sits below the
-  1506 GB/s anchor in `~/experiments/mi210_facts.md`, because this instrument
-  re-reads with 64-bit addressing and two loads in flight. Use the ratios, not
-  that absolute.
+  kernel. The HBM line above (971 GB/s at 4 MB per CU) sits at 64 % of the
+  1506 GB/s anchor in `~/experiments/mi210_facts.md`. This study did not measure
+  why. The anchor is the cool thermal stratum; the hot stratum reads 1349 GB/s.
+  Use the ratios, not the absolute rate.
 
 ## 3. Existing buffer and image builtins: gfx90a policy check
 
