@@ -1,137 +1,147 @@
-# Added features
+# Added functions and features
 
-All features target `gfx90a` (AMD CDNA2, Instinct MI210) only.
-`GLOBAL` and `LDS` below mean `__attribute__((address_space(1)))` and
-`__attribute__((address_space(3)))`.
+All entries target `gfx90a` (AMD CDNA2, Instinct MI210).
+`GLOBAL` = `__attribute__((address_space(1)))`, `LDS` = `__attribute__((address_space(3)))`.
+The "Emits" column is real output from the staged compiler.
 
-## 1. Wide direct global-to-LDS loads
+## 1. Direct global-to-LDS load functions
 
-`global_load_dword{,x2,x3,x4} ... lds` move data from HBM into LDS with no VGPR
-payload and no `ds_write`. Accepted sizes on `gfx90a`: 4, 8, 12, 16 bytes.
+| Function | C signature | Accepted sizes | Emits | Support |
+|---|---|---|---|---|
+| `__builtin_amdgcn_global_load_lds` | `void (GLOBAL void *g, LDS void *lds, const unsigned size, const int offset, const unsigned aux)` | gfx90a: 1, 2, 4, 8, 12, 16 | `global_load_ubyte`, `global_load_ushort`, `global_load_dword`, `global_load_dwordx2`, `global_load_dwordx3`, `global_load_dwordx4` with `lds` | gfx90a accepts the wide sizes here; sizes 8 and 16 are invalid on gfx940 family, 8 is invalid on gfx950 |
+| `__builtin_amdgcn_global_load_lds_base` (new) | `void (GLOBAL void *base, unsigned byte_offset, LDS void *lds_base, const unsigned size, const unsigned aux)` | 4, 8, 12, 16 | `global_load_dword v2, s[4:5] lds`, `global_load_dwordx2 v2, s[4:5] glc lds`, `global_load_dwordx3 v2, s[4:5] slc lds`, `global_load_dwordx4 v2, s[4:5] glc slc lds` | gfx90a only; other targets: `explicit global-to-LDS base contract requires gfx90a` |
+
+`aux` is the cache-policy bit set: 0 none, 1 `glc`, 2 `slc`, 3 both.
+The base form takes one wave-uniform LDS base plus a per-lane global byte
+offset. Hardware adds `lane_id * 4` to the LDS destination.
 
 ```c
-void copy16(GLOBAL unsigned *g, LDS unsigned *lds) {
-  __builtin_amdgcn_global_load_lds(g, lds, /*size=*/16, /*offset=*/0, /*aux=*/0);
+void wide(GLOBAL unsigned *g, LDS unsigned *lds) {
+  __builtin_amdgcn_global_load_lds(g, lds, /*size=*/16, 0, 0);
 }
-```
-
-Wide loads use a hardware LDS permutation: one lane does not receive one
-contiguous block.
-
-## 2. Explicit LDS base contract
-
-One wave-uniform LDS base plus a per-lane global byte offset. Lowering runs
-after scheduling.
-
-```c
 void tile(GLOBAL unsigned *base, unsigned byte_offset, LDS unsigned *lds_base) {
-  __builtin_amdgcn_global_load_lds_base(base, byte_offset, lds_base,
-                                        /*size=*/16, /*aux=*/0);
+  __builtin_amdgcn_global_load_lds_base(base, byte_offset, lds_base, 16, 3);
 }
 ```
 
-## 3. First-read hazard repair
+## 2. Cache-policy load and store functions
 
-The first aliasing DS read needs one more DS operation before its result is
-consumed. `SIInsertWaitcnts` inserts the proven reread and move. It tracks every
-DS read width.
+Twelve new builtins. Load signature: `T (T *p, const unsigned policy)`. Store
+signature: `void (T *p, T v, const unsigned policy)`.
 
-```c
-// The pass repairs the marked read in place, before its first use.
-void first_read(GLOBAL unsigned *g, LDS unsigned *lds, GLOBAL unsigned *out) {
-  __builtin_amdgcn_global_load_lds(g, lds, /*size=*/4, 0, 0);
-  __builtin_amdgcn_s_barrier();
-  *out = lds[0];
-}
-```
+| Width | Type `T` | Bytes | Pointer align | Load emits | Store emits |
+|---|---|---:|---:|---|---|
+| `b8` | `unsigned char` | 1 | 1 | `global_load_ubyte` | `global_store_byte` |
+| `b16` | `unsigned short` | 2 | 2 | `global_load_ushort` | `global_store_short` |
+| `b32` | `unsigned int` | 4 | 4 | `global_load_dword` | `global_store_dword` |
+| `b64` | `unsigned int __attribute__((ext_vector_type(2)))` | 8 | 4 | `global_load_dwordx2` | `global_store_dwordx2` |
+| `b96` | `unsigned int __attribute__((ext_vector_type(3)))` | 12 | 4 | `global_load_dwordx3` | `global_store_dwordx3` |
+| `b128` | `unsigned int __attribute__((ext_vector_type(4)))` | 16 | 4 | `global_load_dwordx4` | `global_store_dwordx4` |
 
-A returning LDS atomic after a direct write stops with a fatal error.
+Names: `__builtin_amdgcn_global_load_cache_b8`, `__builtin_amdgcn_global_load_cache_b16`,
+`__builtin_amdgcn_global_load_cache_b32`, `__builtin_amdgcn_global_load_cache_b64`,
+`__builtin_amdgcn_global_load_cache_b96`, `__builtin_amdgcn_global_load_cache_b128`,
+plus the same six with `store` instead of `load`.
 
-## 4. Hazard markers for hand-written assembly
+Policy values, from `__AMDCACHE(l1, l2)`: 0 default, 1 `GLC`, 2 `SLC`, 3 `GLC|SLC`.
 
-```asm
-.amdgpu_gfx90a_direct_lds_hazard automatic
-.amdgpu_gfx90a_direct_lds_read v24   // dead scratch VGPR
-ds_read_b32 v7, v8
-// Emits: ds_read_b32 v24, v8 ; v_mov_b32_e32 v7, v24
-```
-
-`automatic` repairs in place. `manual` and `manual_no_warn` keep the deferred
-analysis: a later DS operation can satisfy the rule, and `manual` warns when no
-operation does.
-
-## 5. Cache-policy load and store builtins
-
-Exact `GLOBAL` cache policy at native widths: `b8`, `b16`, `b32`, `b64`, `b96`,
-`b128`.
-
-Where they work:
-
-| Item | Rule |
+| Rule | Behavior |
 |---|---|
-| Target | `gfx90a` only; other GPUs are rejected at compile time |
-| Triple form | `-mcpu=gfx90a` or the `amdgpu9.0a-amd-amdhsa` triple |
-| Language | C, C++, and HIP device code; no header include is needed |
-| Memory | global memory; a generic pointer is allowed and the caller must guarantee it points to global memory |
-| Alignment | `b8` 1 byte, `b16` 2 bytes, `b32` to `b128` 4 bytes |
-| Qualifiers | loads accept `const`, stores reject `const`; `volatile` and atomic pointees are rejected |
-| Policy values | 0, `GLC` 1, `SLC` 2, `GLC\|SLC` 3 |
-| Ordering | non-volatile and non-atomic; the policy gives no fence, ordering, or fresh-value guarantee |
+| Target | gfx90a only; other targets: `global cache b32 builtin requires gfx90a` |
+| Language | C, C++, HIP device code; no header include |
+| Memory | global memory; a generic pointer is accepted, the caller must guarantee global memory |
+| `const` | loads accept `const`, stores reject it: `global cache b32 builtin rejects const store pointees` |
+| `volatile`, atomic | rejected: `global cache b32 builtin rejects volatile and atomic pointees` |
+| Ordering | no fence, no ordering, no fresh-value guarantee |
+
+Note: the three diagnostics above all name `b32`, whatever width the source
+uses. The check is shared.
 
 ```c
-typedef unsigned u4 __attribute__((ext_vector_type(4)));
-
 void copy32(GLOBAL const unsigned *p, GLOBAL unsigned *q) {
   unsigned x = __builtin_amdgcn_global_load_cache_b32(p, __AMDCACHE(L1_NO_REUSE, L2_STREAM));
   __builtin_amdgcn_global_store_cache_b32(q, x, __AMDCACHE(L1_NORMAL, L2_NORMAL));
 }
+```
 
-void copy128(GLOBAL const u4 *p, GLOBAL u4 *q) {
-  u4 v = __builtin_amdgcn_global_load_cache_b128(p, __AMDCACHE(L1_NORMAL, L2_STREAM));
-  __builtin_amdgcn_global_store_cache_b128(q, v, __AMDCACHE(L1_NORMAL, L2_NORMAL));
+## 3. Preprocessor macros
+
+| Macro | Value |
+|---|---|
+| `__AMDCACHE_L1_L1_NORMAL__` | 0 |
+| `__AMDCACHE_L1_L1_NO_REUSE__` | 1 |
+| `__AMDCACHE_L2_L2_NORMAL__` | 0 |
+| `__AMDCACHE_L2_L2_STREAM__` | 2 |
+| `__AMDCACHE(l1,l2)` | `(L1 bits \| L2 bits)` |
+
+Defined for C, C++, and HIP device code on gfx90a only.
+
+## 4. First-read hazard repair
+
+`SIInsertWaitcnts` repairs the first aliasing DS read after a direct write. It
+tracks every DS read width and inserts the executed-confirmed reread and move.
+
+| Case | Result |
+|---|---|
+| `ds_read_b32`, `ds_read2_b32`, `ds_read_b64`, `ds_read_b128`, other pure DS reads | repaired |
+| Partial or full destination overwrite before the repair | handled, saved value is not reused |
+| Returning LDS atomic after a direct write | stops with a fatal error, by design |
+
+```c
+void first_read(GLOBAL unsigned *g, LDS unsigned *lds, GLOBAL unsigned *out) {
+  __builtin_amdgcn_global_load_lds(g, lds, 4, 0, 0);
+  __builtin_amdgcn_s_barrier();
+  *out = lds[0];   // reread plus v_mov_b32_e32 inserted here
 }
 ```
 
-Unsupported policies and bad alignment are rejected at compile time.
+## 5. Assembler directives
 
-## 6. `__AMDCACHE` policy macro
+| Directive | Argument | Effect |
+|---|---|---|
+| `.amdgpu_gfx90a_direct_lds_hazard` | `automatic`, `manual`, `manual_no_warn` | selects the repair policy |
+| `.amdgpu_gfx90a_direct_lds_read` | one dead VGPR | marks the next DS read and names the scratch register |
 
-```c
-#define STREAM  __AMDCACHE(L1_NO_REUSE, L2_STREAM)  // 3
-#define DEFAULT __AMDCACHE(L1_NORMAL,   L2_NORMAL)  // 0
+```asm
+.amdgpu_gfx90a_direct_lds_hazard automatic
+.amdgpu_gfx90a_direct_lds_read v24
+ds_read_b32 v7, v8
+// Emits: ds_read_b32 v24, v8 ; v_mov_b32_e32 v7, v24
 ```
 
-Tokens: `L1_NORMAL`, `L1_NO_REUSE`, `L2_NORMAL`, `L2_STREAM`. The macro is
-defined for C, C++, and HIP device code on `gfx90a`.
+`automatic` repairs in place, right after the marked read. `manual` and
+`manual_no_warn` keep the deferred analysis, where a later DS operation can
+satisfy the rule and `manual` warns when nothing does.
 
-## 7. Auto direct-LDS pass
-
-`AMDGPUAutoDirectLDS` rewrites proven staged LDS tiles into direct loads.
-
-```console
-clang --target=amdgcn-amd-amdhsa -mcpu=gfx90a \
-      -mllvm -amdgpu-direct-lds-cfg-v2-atomic kernel.c
-```
+## 6. Pass and flags
 
 | Flag | Effect |
 |---|---|
-| `-amdgpu-direct-lds-cfg-v2-diagnostic` | report candidates only |
-| `-amdgpu-direct-lds-cfg-v2-atomic` | enable atomic lowering |
-| `-amdgpu-direct-lds-cfg-v2-allow-unknown-cost` | allow a legal plan of unknown cost |
+| `-mllvm -amdgpu-direct-lds-cfg-v2-diagnostic` | report candidates, change nothing |
+| `-mllvm -amdgpu-direct-lds-cfg-v2-atomic` | enable atomic `cfg_v2` lowering |
+| `-mllvm -amdgpu-direct-lds-cfg-v2-allow-unknown-cost` | allow a legal plan of unknown cost |
 
-## 8. AS8 x4 prototype intrinsic
+`AMDGPUAutoDirectLDS` rewrites proven staged LDS tiles into direct loads.
 
-`llvm.amdgcn.gfx90a.as8.global.load.lds.x4` reads 16 bytes through the AS8
-resource into LDS. It is a target-only intrinsic; it has no builtin.
+## 7. AS8 x4 prototype intrinsic
 
-## Documentation
+```llvm
+call void @llvm.amdgcn.gfx90a.as8.global.load.lds.x4(
+    ptr addrspace(8) %rsrc, ptr addrspace(3) %lds, i32 16,
+    i32 %raw_offset, i32 0, i32 0, i32 0)
+```
+
+Target-only intrinsic, no builtin. Reads 16 bytes through the AS8 resource and
+writes four dwords to the native gfx90a LDS layout.
+
+## 8. Documentation
 
 | File | Topic |
 |---|---|
 | `llvm/docs/AMDGPUDirectLDSWaits.md` | counter model, first-read hazard, verified loops |
 | `llvm/docs/AMDGPUDirectLDSProfitability.md` | cost model and measurements |
 | `llvm/docs/AMDGPUCachePolicyB32.md` | b32 policy builtins |
-| `llvm/docs/AMDGPUCachePolicyWidths.md` | all widths |
+| `llvm/docs/AMDGPUCachePolicyWidths.md` | all widths and alignment evidence |
 | `llvm/docs/AMDGPUCachePolicyValidation.md` | validation rules |
 | `llvm/docs/AMDGPUAS8DirectLDSPrototype.md` | AS8 x4 prototype |
 | `llvm/docs/AMDGPUAS8B1CPUIntegration.md` | AS8 B1 CPU path |
