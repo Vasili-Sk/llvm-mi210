@@ -28,11 +28,15 @@ Measured on MI210. Harness: `llvm/utils/mi210-cache-policy-ladder/lds.hip` with
 cycles = ns x 1.7.
 
 LDS destination layout, measured by filling LDS with per-lane tagged data and reading
-the tile back. Hardware places lane `n` at `lds + n * 4`. A size-4 load therefore
-writes a linear image and is byte-exact. A size-8, size-12 or size-16 load writes
-4-byte groups at `lds + n * 4 + 64 * k`, so the lanes overlap and the image is
-shuffled. The consumer must read that same layout back, or the kernel must use the
-base form with lane-uniform data.
+the tile back. The LDS destination is one wave-uniform value; hardware scatters the
+lanes. With `w` the dword offset from that base, `n` the lane and `j` the payload word
+index: size 4 gives `w = n`, a linear and byte-exact image. Size 8 gives
+`w = 16*(n>>3) + (n&7) + 8*j`. Size 12 and 16 give
+`w = 16*(n>>2) + (n&3) + 4*bitswap2(j)` with `bitswap2(j) = ((j&1)<<1) | (j>>1)`, so a
+lane's bytes are scattered over a 1024-byte wavefront footprint, not written
+contiguously. A consumer that expects a linear image reads the wrong bytes:
+279 552 of 425 984 differ. Read the same layout back, or use the base form with
+lane-uniform data.
 
 | Measurement, one wavefront per CU unless stated | Result |
 |---|---|
