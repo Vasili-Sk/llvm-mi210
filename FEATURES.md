@@ -149,7 +149,7 @@ per-launch cost. The same shape, measured with more passes inside one launch:
 
 | Passes per launch | 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Rate | 975 GB/s | 1113 GB/s | 1287 GB/s | 1429 GB/s | 1531 GB/s | 1619 GB/s | 1646 GB/s | 1684 GB/s |
+| Rate, TCP basis | 975 GB/s | 1113 GB/s | 1287 GB/s | 1429 GB/s | 1531 GB/s | 1619 GB/s | 1646 GB/s | 1684 GB/s |
 
 Temperature was read in the same process, before and after every timed launch:
 
@@ -160,8 +160,12 @@ Temperature was read in the same process, before and after every timed launch:
 | 3 launches of 33 s each | 43 C to 54 C | 41 C to 46 C | 1655 GB/s to 1687 GB/s |
 
 Memory temperature stayed between 42 C and 54 C and HBM between 40 C and 46 C during
-these runs. The sustained long-window rate is 1.42 TB/s to 1.69 TB/s, counted as TCP
-counter bytes per kernel window, against a 1.6 TB/s nominal rating.
+those runs. The 1.42 TB/s to 1.69 TB/s figures count TCP counter bytes per kernel
+window. The same launches measured on the DRAM side, `TCC_EA_RDREQ` x 64, give 955 GB/s
+at 1 pass, 1273 GB/s at 8, 1334 GB/s at 32 and 1348 GB/s at 128 passes: the TCP basis
+reads up to 24.3 % high, because 21.63 % of the steady-state reads are served by L2 in
+this shape (5.01 % on the first pass). Comparisons made on one basis, such as the
+direct-versus-register rows above, are not affected by that factor.
 
 Measured latency of each level. Dependent pointer chase: every hop uses the address the
 previous load returned, one wavefront per CU, so nothing hides the time. One round is
