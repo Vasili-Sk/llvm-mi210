@@ -23,6 +23,42 @@ void tile(GLOBAL unsigned *base, unsigned byte_offset, LDS unsigned *lds_base) {
 }
 ```
 
+Measured on MI210. Harness: `llvm/utils/mi210-cache-policy-ladder/lds.hip` with
+`lds_host.cpp` and `build-lds.sh`. Shader clock is pinned at 1700 MHz, so
+cycles = ns x 1.7.
+
+LDS destination layout, measured by filling LDS with per-lane tagged data and reading
+the tile back. Hardware places lane `n` at `lds + n * 4`. A size-4 load therefore
+writes a linear image and is byte-exact. A size-8, size-12 or size-16 load writes
+4-byte groups at `lds + n * 4 + 64 * k`, so the lanes overlap and the image is
+shuffled. The consumer must read that same layout back, or the kernel must use the
+base form with lane-uniform data.
+
+| Measurement, one wavefront per CU unless stated | Result |
+|---|---|
+| direct fill of 4096 bytes per pass, L2-resident source | 203.8 ns per pass, 346 cycles, 2763 GB/s chip-wide |
+| direct fill, HBM-resident source | 543.4 ns per pass, 841 GB/s chip-wide |
+| direct fill, HBM source, 4 wavefronts per CU | 1540 GB/s chip-wide |
+| direct fill, HBM source, 8 wavefronts per CU | 1303 GB/s chip-wide |
+| register path `global_load_dwordx4` then `ds_write_b128`, HBM, 4 wavefronts per CU | 1010 GB/s chip-wide |
+| direct fill with `slc`, against no bits | +3 % |
+| direct fill with `glc slc`, against no bits | +4 % |
+| dependent `ds_read_b32` in LDS | 38.9 ns, 66 cycles |
+| `ds_write_b32` then dependent `ds_read_b32`, same address | 45.7 ns, 78 cycles |
+| LDS copy `ds_read_b128` to `ds_write_b128`, 8 wavefronts per CU | 73.9 GB/s per CU, 7688 GB/s chip-wide |
+
+One wavefront per CU reaches 841 GB/s of the about 1500 GB/s this card delivers, so a
+direct-to-LDS producer needs at least four wavefronts per CU. At four wavefronts the
+direct path is 52 % faster than the register path and uses no vector registers for the
+data. The LDS copy figure is a loop-structure result, not an LDS peak: every pass
+carries an `s_waitcnt`, and 73.9 GB/s per CU is about a third of the 128 bytes per
+CU-cycle LDS port.
+
+Known limitation. A function that holds both a direct global-to-LDS load and a
+sub-word LDS read (`ds_read_u8` or `ds_read_u16`) stops the compiler with
+`gfx90a direct-LDS hazard repair cannot split the DS read destination`. A 32-bit or
+wider LDS read is accepted.
+
 ## 2. Cache-policy load and store functions
 
 Twelve new builtins. Load signature: `T (T *p, const unsigned policy)`. Store
