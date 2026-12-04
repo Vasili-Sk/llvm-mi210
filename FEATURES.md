@@ -135,19 +135,21 @@ that rate.
 
 Measured latency of each level. Dependent pointer chase: every hop uses the address the
 previous load returned, one wavefront per CU, so nothing hides the time. One round is
-that load plus the address rebuild, about 6 VALU instructions, roughly 4 ns to 5 ns of
-the total. The chain footprint selects the level. Harness:
+that load plus the address rebuild, about 6 VALU instructions, roughly 4 ns to 5 ns, so
+7 to 9 cycles, of the total. The chain footprint selects the level. The shader clock is
+pinned at 1700 MHz on this card, so cycles = ns x 1.7. Harness:
 `llvm/utils/mi210-cache-policy-ladder/lat.hip`.
 
 | Chain footprint per CU | `L1_NORMAL L2_NORMAL` | `L1_NO_REUSE` | `L2_STREAM` | Level |
 |---|---:|---:|---:|---|
-| 2 KB | 93.6 ns | 171.3 ns | 93.6 ns | L1 |
-| 16 KB | 95.3 ns | 172.0 ns | 95.3 ns | L1 full |
-| 64 KB | 218.5 ns | 218.8 ns | 189.0 ns | L2 |
-| 256 KB, 26 MB total | 338.9 ns | 339.1 ns | 297.6 ns | memory |
-| 1 MB, 104 MB total | 338.8 ns | 339.1 ns | 332.3 ns | memory |
+| 2 KB | 93.6 ns, 159 cycles | 171.3 ns, 291 cycles | 93.6 ns, 159 cycles | L1 |
+| 16 KB | 95.3 ns, 162 cycles | 172.0 ns, 292 cycles | 95.3 ns, 162 cycles | L1 full |
+| 64 KB | 218.5 ns, 371 cycles | 218.8 ns, 372 cycles | 189.0 ns, 321 cycles | L2 |
+| 256 KB, 26 MB total | 338.9 ns, 576 cycles | 339.1 ns, 576 cycles | 297.6 ns, 506 cycles | memory |
+| 1 MB, 104 MB total | 338.8 ns, 576 cycles | 339.1 ns, 576 cycles | 332.3 ns, 565 cycles | memory |
 
-- L1 round: about 94 ns. L2 round: 190 ns to 219 ns. Memory round: 337 ns to 356 ns.
+- L1 round: about 94 ns, about 160 cycles. L2 round: 190 ns to 219 ns, 321 to 372
+  cycles. Memory round: 337 ns to 356 ns, 573 to 605 cycles.
 - A memory read costs about 6 times an L1 read.
 - `L1_NO_REUSE` on L1-resident data turns a 95 ns round into a 172 ns round, which is
   the L2 number. That is the mechanism behind the bandwidth cost above.
@@ -155,10 +157,11 @@ the total. The chain footprint selects the level. Harness:
   bandwidth on re-read data. Latency and bandwidth do not move together.
 
 Latency is not what limits a bandwidth kernel; overlap is. With 8 independent chains
-per lane the cost per issued load falls to 18.5 ns from L1, 45 ns from L2, and 54 ns
-from memory, at one wavefront per CU. At 8 wavefronts per CU the same measurements are
-79 ns to 94 ns, because the wavefronts share the CU. A kernel needs about 8 loads in
-flight per lane to pay for memory latency.
+per lane the cost per issued load falls to 18.5 ns, 31 cycles, from L1, 45 ns, 77
+cycles, from L2, and 54 ns, 92 cycles, from memory, at one wavefront per CU. At 8
+wavefronts per CU the same measurements are 79 ns to 94 ns, 134 to 160 cycles, because
+the wavefronts share the CU. A kernel needs about 8 loads in flight per lane to pay for
+memory latency.
 
 What the policy bits mean on gfx90a. `L1_NO_REUSE` sets `GLC` on the load: the load
 misses L1 and fetches from L2, and the line does not persist in L1 across wavefronts.
