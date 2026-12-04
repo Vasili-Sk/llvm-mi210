@@ -64,7 +64,44 @@ void copy32(GLOBAL const unsigned *p, GLOBAL unsigned *q) {
 }
 ```
 
-## 3. Preprocessor macros
+## 3. Existing buffer and image builtins: gfx90a policy check
+
+The policy argument of the existing buffer, image, and to-LDS builtins is now
+checked on `gfx90a`. A bad bit is a compile error, for example
+`gfx90a cache policy has unsupported bits for s_buffer_load_i32`. The check runs
+only when the target cpu is `gfx90a`.
+
+Policy bits: `GLC` 1, `SLC` 2, `SWZ` 8, `SCC` 16, volatile `0x80000000`.
+
+| Family | Builtins | Allowed policy bits |
+|---|---|---|
+| MTBUF scalar | `s_buffer_load_i8`, `_u8`, `_i16`, `_u16`, `_i32`, `_f16`, `_f32`, and the `v2`, `v3`, `v4`, `v8`, `v16` forms — 23 names | `GLC` only |
+| MUBUF raw | `raw_buffer_load_b{8,16,32,64,96,128}`, `raw_buffer_store_b{8,16,32,64,96,128}`, `raw_buffer_{load,store}_format_v4f{16,32}` — 16 names | `GLC`, `SLC`, `SWZ`, `SCC`, volatile |
+| MUBUF struct format | `struct_buffer_{load,store}_format_v4f{16,32}` — 4 names | `GLC`, `SLC`, `SWZ`, `SCC`, volatile |
+| MUBUF atomics | `raw_ptr_buffer_atomic_{add_i32,fadd_f32,fadd_f64,fadd_v2f16,fmin_f32,fmin_f64,fmax_f32,fmax_f64}` — 8 names | `SLC`, `SWZ`, `SCC`, volatile; `GLC` is rejected |
+| Buffer to LDS | `raw_ptr_buffer_load_lds`, `raw_ptr_buffer_load_async_lds`, `struct_ptr_buffer_load_lds`, `struct_ptr_buffer_load_async_lds` — 4 names | `GLC`, `SLC`, `SWZ`, `SCC`, volatile |
+| Generic to LDS | `load_to_lds`, `load_async_to_lds` | `GLC`, `SLC`, `SCC`, volatile; `SWZ` only for an address-space 7 source; address space 9 is rejected with `gfx90a load to LDS does not support address space 9` |
+| Direct to LDS | `global_load_lds`, `global_load_lds_base`, `global_load_async_lds` | `GLC`, `SLC`, `SCC`, volatile |
+| Image | 118 `image_*` builtins, except the 5 `image_bvh_*` forms | `GLC`, `SLC`, `SCC`, volatile |
+| Any other builtin | not checked | — |
+
+The policy argument must stay a constant expression. All names carry the
+`__builtin_amdgcn_` prefix. Evidence: `clang/test/Sema/amdgpu-cache-policy-validation.c`.
+
+```c
+void ok(__amdgpu_buffer_rsrc_t r, __amdgpu_texture_t img) {
+  __builtin_amdgcn_raw_buffer_load_b32(r, 0, 0, 0x8000001b); // volatile|SCC|SLC|GLC
+  __builtin_amdgcn_s_buffer_load_i32(r, 0, 1);               // GLC
+  __builtin_amdgcn_image_load_2d_f32_i32(1, 0, 0, img, 0, 19);
+}
+
+void bad(__amdgpu_buffer_rsrc_t r) {
+  __builtin_amdgcn_raw_buffer_load_b32(r, 0, 0, 4);  // error: unsupported bits
+  __builtin_amdgcn_s_buffer_load_i32(r, 0, 2);       // error: SLC is not allowed
+}
+```
+
+## 4. Preprocessor macros
 
 | Macro | Value |
 |---|---|
@@ -76,7 +113,7 @@ void copy32(GLOBAL const unsigned *p, GLOBAL unsigned *q) {
 
 Defined for C, C++, and HIP device code on gfx90a only.
 
-## 4. First-read hazard repair
+## 5. First-read hazard repair
 
 `SIInsertWaitcnts` repairs the first aliasing DS read after a direct write. It
 tracks every DS read width and inserts the executed-confirmed reread and move.
@@ -95,7 +132,7 @@ void first_read(GLOBAL unsigned *g, LDS unsigned *lds, GLOBAL unsigned *out) {
 }
 ```
 
-## 5. Assembler directives
+## 6. Assembler directives
 
 | Directive | Argument | Effect |
 |---|---|---|
@@ -113,7 +150,7 @@ ds_read_b32 v7, v8
 `manual_no_warn` keep the deferred analysis, where a later DS operation can
 satisfy the rule and `manual` warns when nothing does.
 
-## 6. Pass and flags
+## 7. Pass and flags
 
 | Flag | Effect |
 |---|---|
@@ -123,7 +160,7 @@ satisfy the rule and `manual` warns when nothing does.
 
 `AMDGPUAutoDirectLDS` rewrites proven staged LDS tiles into direct loads.
 
-## 7. AS8 x4 prototype intrinsic
+## 8. AS8 x4 prototype intrinsic
 
 ```llvm
 call void @llvm.amdgcn.gfx90a.as8.global.load.lds.x4(
@@ -134,7 +171,7 @@ call void @llvm.amdgcn.gfx90a.as8.global.load.lds.x4(
 Target-only intrinsic, no builtin. Reads 16 bytes through the AS8 resource and
 writes four dwords to the native gfx90a LDS layout.
 
-## 8. Documentation
+## 9. Documentation
 
 | File | Topic |
 |---|---|
