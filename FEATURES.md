@@ -65,6 +65,19 @@ operation does.
 Exact `GLOBAL` cache policy at native widths: `b8`, `b16`, `b32`, `b64`, `b96`,
 `b128`.
 
+Where they work:
+
+| Item | Rule |
+|---|---|
+| Target | `gfx90a` only; other GPUs are rejected at compile time |
+| Triple form | `-mcpu=gfx90a` or the `amdgpu9.0a-amd-amdhsa` triple |
+| Language | C, C++, and HIP device code; no header include is needed |
+| Memory | global memory; a generic pointer is allowed and the caller must guarantee it points to global memory |
+| Alignment | `b8` 1 byte, `b16` 2 bytes, `b32` to `b128` 4 bytes |
+| Qualifiers | loads accept `const`, stores reject `const`; `volatile` and atomic pointees are rejected |
+| Policy values | 0, `GLC` 1, `SLC` 2, `GLC\|SLC` 3 |
+| Ordering | non-volatile and non-atomic; the policy gives no fence, ordering, or fresh-value guarantee |
+
 ```c
 typedef unsigned u4 __attribute__((ext_vector_type(4)));
 
