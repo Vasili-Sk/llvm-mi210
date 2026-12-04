@@ -134,9 +134,10 @@ Three measured points.
    −29.7 % at 1 MB per CU, and −5.6 % at 4 MB per CU, where L2 has nothing left to
    keep.
 
-No shape in this measurement ran faster with the no-reuse bits. The largest apparent
-gain is 2.0 % (4502 GB/s against 4413 GB/s at 32 KB per CU and 16 wavefronts per CU),
-inside the run-to-run scatter.
+No shape in this measurement gained more than 3.5 % from a no-reuse bit. The positive
+cases are `L1_NO_REUSE` +3.5 % (1370 GB/s against 1418 GB/s at 2 MB per CU and 8
+wavefronts per CU) and `L2_STREAM` +3.4 % (4413 GB/s against 4563 GB/s at 32 KB per CU
+and 16 wavefronts per CU); both sit inside the run-to-run scatter of this ladder.
 
 A loop that keeps only two loads in flight per lane measures 963 GB/s from memory; the
 same loop with eight independent loads measures 1310 GB/s to 1342 GB/s.
@@ -182,7 +183,7 @@ pinned at 1700 MHz on this card, so cycles = ns x 1.7. Harness:
 | 256 KB, 26 MB total | 338.9 ns, 576 cycles | 339.1 ns, 576 cycles | 297.6 ns, 506 cycles | memory |
 | 1 MB, 104 MB total | 338.8 ns, 576 cycles | 339.1 ns, 576 cycles | 332.3 ns, 565 cycles | memory |
 
-- L1 round: about 94 ns, about 160 cycles. L2 round: 190 ns to 219 ns, 321 to 372
+- L1 round: about 94 ns, about 160 cycles. L2 round: 189.0 ns to 218.5 ns, 321 to 371
   cycles. Memory round: 337 ns to 356 ns, 573 to 605 cycles.
 - `L1_NO_REUSE` on L1-resident data turns a 95.3 ns round into a 172.0 ns round.
 - `L2_STREAM` shortens the L2 round, 189.0 ns against 218.5 ns.
