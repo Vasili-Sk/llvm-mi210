@@ -1,19 +1,23 @@
-// MI210 cache-level read-bandwidth ladder, host driver.
-// Built by build.sh. Run only under ~/mi210_lock.
+// MI210 cache ladder v2 host driver.
+// Geometry sweep: grid 416, 832, 1664 x slice 2048..262144 B x policy 0..3.
+// Per point: one warmup launch, then one timed launch. The repeat loop is inside
+// the kernel, so the timed launch window is kernel work only.
 //
-// Prints one CSV line per (grid, block slice, policy) point:
-//   grid,wf_per_cu,slice_bytes,per_cu_bytes,policy,iters,microseconds,GBps
+// This process prints the point manifest (event timing included for reference).
+// The reported bandwidth comes from the rocprof kernel duration and the
+// TCP_TOTAL_READ counter; parse_ladder2.py merges them.
+//
+// usage: ./ladder2 ladder2.hsaco > manifest.csv
 
 #include <hip/hip_runtime_api.h>
 #include <algorithm>
-#include <cinttypes>
 #include <cstdio>
-#include <cstring>
 #include <cstdlib>
+#include <cstring>
 
-static void check(hipError_t E, const char *What) {
+static void ck(hipError_t E, const char *W) {
   if (E != hipSuccess) {
-    std::fprintf(stderr, "HIP error at %s: %d %s\n", What, int(E),
+    std::fprintf(stderr, "HIP error at %s: %d %s\n", W, int(E),
                  hipGetErrorString(E));
     std::exit(1);
   }
@@ -27,92 +31,91 @@ static const unsigned long long TargetTraffic = 2000000000ull;
 
 int main(int Argc, char **Argv) {
   if (Argc != 2) {
-    std::fprintf(stderr, "usage: %s kernels.hsaco\n", Argv[0]);
+    std::fprintf(stderr, "usage: %s ladder2.hsaco\n", Argv[0]);
     return 2;
   }
-  check(hipInit(0), "init");
+  ck(hipInit(0), "init");
   hipDeviceProp_t Prop;
-  check(hipGetDeviceProperties(&Prop, 0), "props");
-  std::fprintf(stderr, "GPU: %s (%s) CUs=%d clock=%d MHz mem=%d MHz\n",
-               Prop.name, Prop.gcnArchName, Prop.multiProcessorCount,
-               Prop.clockRate, Prop.memoryClockRate);
-  if (std::strncmp(Prop.gcnArchName, "gfx90a", 6) != 0)
-    return 2;
+  ck(hipGetDeviceProperties(&Prop, 0), "props");
+  if (std::strncmp(Prop.gcnArchName, "gfx90a", 6) != 0) return 2;
 
   hipModule_t Module;
-  check(hipModuleLoad(&Module, Argv[1]), "load");
-  hipFunction_t Fn[4];
-  for (unsigned P = 0; P < 4; ++P) {
-    char Name[32];
-    std::snprintf(Name, sizeof(Name), "p%u", P);
-    check(hipModuleGetFunction(&Fn[P], Module, Name), "getfunction");
-  }
+  ck(hipModuleLoad(&Module, Argv[1]), "load");
+  hipFunction_t Fn[4][3];  // [policy][ilp index: 0=2,1=4,2=8]
+  for (unsigned P = 0; P < 4; ++P)
+    for (unsigned I = 0; I < 3; ++I) {
+      char Name[32];
+      std::snprintf(Name, sizeof(Name), "p%ui%u", P, 2u << I);
+      ck(hipModuleGetFunction(&Fn[P][I], Module, Name), "getfunction");
+    }
 
   unsigned long long MaxBytes = 0;
   for (unsigned G : Grids)
     for (unsigned S : Slices)
       MaxBytes = std::max(MaxBytes, (unsigned long long)G * S);
   unsigned *Buf, *Out;
-  check(hipMalloc(&Buf, MaxBytes), "malloc");
-  check(hipMalloc(&Out, 4), "malloc out");
-  // Touch every page before timing, then leave the data in place.
-  check(hipMemset(Buf, 0x5a, MaxBytes), "memset");
-  check(hipDeviceSynchronize(), "sync");
+  ck(hipMalloc(&Buf, MaxBytes), "malloc");
+  ck(hipMalloc(&Out, 4), "malloc out");
+  ck(hipMemset(Buf, 0x5a, MaxBytes), "memset");
+  ck(hipDeviceSynchronize(), "sync");
 
   hipEvent_t T0, T1;
-  check(hipEventCreate(&T0), "event0");
-  check(hipEventCreate(&T1), "event1");
+  ck(hipEventCreate(&T0), "e0");
+  ck(hipEventCreate(&T1), "e1");
 
-  std::printf("grid,wf_per_cu,slice_B,per_cu_B,policy,name,iters,us,GBps\n");
+  std::printf(
+      "point,grid,wf_per_cu,slice_B,per_cu_B,policy,name,kernel,ilp,iters,"
+      "event_us,event_GBps\n");
   std::fflush(stdout);
 
+  unsigned Point = 0;
   for (unsigned G : Grids) {
     for (unsigned S : Slices) {
-      unsigned Units = S / 16u;  // 16 byte units per lane pass
-      if (Units % 128u != 0u)
-        continue;
-      unsigned long long PerLaunch = (unsigned long long)G * S;
-      unsigned Iters = (unsigned)((TargetTraffic + PerLaunch - 1) / PerLaunch);
-      if (Iters < 1u)
-        Iters = 1u;
-      if (Iters > 100000u)
-        Iters = 100000u;
+      unsigned Units = S / 16u;
+      // Largest ILP whose per-pass span (64 lanes x ILP x 16 B) divides the slice.
+      unsigned Ilp = 2u, Ii = 0u;
+      for (int I = 2; I >= 0; --I) {  // 8, then 4, then 2
+        unsigned C = 2u << I;
+        if (Units % (64u * C) == 0u) {
+          Ilp = C;
+          Ii = (unsigned)I;
+          break;
+        }
+      }
+      unsigned long long PerLaunch = (unsigned long long)G * Units * 16ull;
+      unsigned Iters =
+          (unsigned)((TargetTraffic + PerLaunch - 1) / PerLaunch);
+      if (Iters < 1u) Iters = 1u;
       for (unsigned P = 0; P < 4; ++P) {
         void *Args[] = {&Buf, &Units, &Iters, &Out};
-        // Warmup: fills the level under test for this geometry.
-        check(hipModuleLaunchKernel(Fn[P], G, 1, 1, 64, 1, 1, 0, nullptr, Args,
-                                    nullptr),
-              "warmup");
-        check(hipDeviceSynchronize(), "warmsync");
-        float BestMs = 1e30f;
-        for (unsigned Rep = 0; Rep < 3; ++Rep) {
-          check(hipEventRecord(T0), "rec0");
-          check(hipModuleLaunchKernel(Fn[P], G, 1, 1, 64, 1, 1, 0, nullptr, Args,
-                                      nullptr),
-                "launch");
-          check(hipEventRecord(T1), "rec1");
-          check(hipEventSynchronize(T1), "sync");
-          float Ms = 0.f;
-          check(hipEventElapsedTime(&Ms, T0, T1), "elapsed");
-          BestMs = std::min(BestMs, Ms);
-        }
-        double Bytes = (double)PerLaunch * Iters;
-        double Gbps = Bytes / (BestMs * 1e6);
-        std::printf("%u,%u,%u,%u,%u,%s,%u,%.1f,%.0f\n", G, G / 104u, S,
-                    (unsigned)(S * G / 104u), P, PolicyName[P], Iters,
-                    BestMs * 1000.0, Gbps);
+        ck(hipModuleLaunchKernel(Fn[P][Ii], G, 1, 1, 64, 1, 1, 0, nullptr, Args,
+                                 nullptr),
+           "warmup");
+        ck(hipDeviceSynchronize(), "warmsync");
+        ck(hipEventRecord(T0), "r0");
+        ck(hipModuleLaunchKernel(Fn[P][Ii], G, 1, 1, 64, 1, 1, 0, nullptr, Args,
+                                 nullptr),
+           "launch");
+        ck(hipEventRecord(T1), "r1");
+        ck(hipEventSynchronize(T1), "sync");
+        float Ms = 0.f;
+        ck(hipEventElapsedTime(&Ms, T0, T1), "elapsed");
+        char Sym[32];
+        std::snprintf(Sym, sizeof(Sym), "p%ui%u", P, Ilp);
+        std::printf("%u,%u,%u,%u,%llu,%u,%s,%s,%u,%u,%.1f,%.0f\n", Point, G,
+                    G / 104u, S, (unsigned long long)G * S / 104ull, P,
+                    PolicyName[P], Sym, Ilp, Iters, Ms * 1000.0,
+                    (double)PerLaunch * Iters / (Ms * 1e6));
         std::fflush(stdout);
+        ++Point;
       }
     }
   }
 
-  std::fprintf(stderr, "GPU temp after run (milli-C): ");
-  std::fflush(stderr);
-  check(hipDeviceSynchronize(), "final sync");
-  check(hipEventDestroy(T0), "destroy0");
-  check(hipEventDestroy(T1), "destroy1");
-  check(hipFree(Buf), "free");
-  check(hipFree(Out), "free out");
-  check(hipModuleUnload(Module), "unload");
+  ck(hipEventDestroy(T0), "d0");
+  ck(hipEventDestroy(T1), "d1");
+  ck(hipFree(Buf), "free");
+  ck(hipFree(Out), "free out");
+  ck(hipModuleUnload(Module), "unload");
   return 0;
 }

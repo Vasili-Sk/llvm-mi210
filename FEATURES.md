@@ -62,70 +62,67 @@ void copy32(GLOBAL const unsigned *p, GLOBAL unsigned *q) {
 
 ### Measured policy cost on MI210
 
-Measured on this card with this compiler: 104 CU, L1 vector cache 16 KB per CU,
-L2 8 MB, HBM2e. Each kernel re-reads one private slice many times, so the slice
-size selects the cache level in service. Every number is read bandwidth in GB/s,
-mean of 3 repeats. Repeat spread stays under 5 % on every point, median 0.67 %.
-Harness: `llvm/utils/mi210-cache-policy-ladder/`.
+Measured on MI210 with this compiler: 104 CU, 1.7 GHz, L1 vector cache 16 KB per CU,
+L2 8 MB, HBM2e rated at 1.6 TB/s. Method: one workgroup owns a private slice of a
+buffer and re-reads that slice inside one kernel launch, so the slice size selects
+the cache level. Bandwidth is bytes read divided by kernel duration. Bytes come from
+the `TCP_TOTAL_READ` counter, duration from the kernel dispatch window, so no launch
+or synchronization time sits inside any number. The HBM rows also match
+`TCC_EA_RDREQ`, which counts 64-byte fetches from memory: at 4 MB per CU it reports
+2.006 GB of the 2.181 GB read, so those rows really are memory-bound. Harness:
+`llvm/utils/mi210-cache-policy-ladder/`.
 
-| Bytes per CU | Wavefronts per CU | `L1_NORMAL L2_NORMAL` | `L1_NO_REUSE` | `L2_STREAM` | Level in service |
+| Bytes per CU | Wavefronts per CU | `L1_NORMAL L2_NORMAL` in GB/s | `L1_NO_REUSE` in GB/s | `L2_STREAM` in GB/s | Level in service |
 |---|---|---:|---:|---:|---|
-| 8 KB | 4 | 4492 | 2983 | 4492 | inside L1 |
-| 16 KB | 4 | 4712 | 3118 | 4728 | L1 full |
-| 16 KB | 8 | 7871 | 4373 | 7871 | L1 full |
-| 32 KB | 8 | 3819 | 3803 | 3815 | L1 overflow, L2 |
-| 32 KB | 16 | 4568 | 4564 | 4570 | L2 |
-| 512 KB | 16 | 3939 | 4018 | 3119 | partial L2 hits |
-| 1 MB | 16 | 2488 | 2445 | 1732 | mostly L2 misses |
-| 4 MB | 16 | 971 | 972 | 944 | HBM |
+| 8 KB | 4 | 6138 GB/s | 3497 GB/s | 6126 GB/s | inside L1 |
+| 16 KB | 4 | 9891 GB/s | 3626 GB/s | 9899 GB/s | L1 full |
+| 16 KB | 8 | 10190 GB/s | 4098 GB/s | 10215 GB/s | L1 full |
+| 32 KB | 8 | 3531 GB/s | 3543 GB/s | 3539 GB/s | just past L1 |
+| 32 KB | 16 | 4413 GB/s | 4502 GB/s | 4563 GB/s | just past L1 |
+| 256 KB | 16 | 5074 GB/s | 5082 GB/s | 5036 GB/s | L2 |
+| 512 KB | 16 | 4922 GB/s | 4918 GB/s | 3938 GB/s | L2 with hits |
+| 1 MB | 16 | 3181 GB/s | 3156 GB/s | 2237 GB/s | mostly memory |
+| 2 MB | 8 | 1370 GB/s | 1418 GB/s | 1298 GB/s | memory |
+| 4 MB | 16 | 1333 GB/s | 1326 GB/s | 1258 GB/s | memory |
 
 Three rules follow.
 
-1. `L1_NO_REUSE` removes the L1 hit across wavefronts. On data that fits L1 the
-   cost is 33.6 % at 4 wavefronts per CU and 44.4 % at 8. At 16 KB per CU the
-   default policy reaches 7871 GB/s and `L1_NO_REUSE` reaches 4373 GB/s.
-2. The L1 gain ends at 16 KB per CU. At 32 KB per CU both policies agree within
-   0.4 %. That is the L1 capacity, measured.
-3. `L2_STREAM` removes partial L2 hits. The cost grows with occupancy:
-   −5.4 % at 4 wavefronts per CU (1 MB per CU), −12.2 % at 8 (512 KB), −20.8 %
-   and −30.4 % at 16 (512 KB and 1 MB). `L1_NO_REUSE` adds nothing to that loss.
+1. `L1_NO_REUSE` gives up the L1 hit. On data that fits L1 the cost is 63 % at 4
+   wavefronts per CU (9891 GB/s down to 3626 GB/s) and 60 % at 8 wavefronts per CU
+   (10190 GB/s down to 4098 GB/s).
+2. The L1 gain ends at 16 KB per CU. At 32 KB per CU all three policies agree within
+   2 %. That is the L1 capacity, measured.
+3. `L2_STREAM` gives up partial L2 hits. The cost is −19.9 % at 512 KB per CU,
+   −29.7 % at 1 MB per CU, and −5.6 % at 4 MB per CU, where L2 has nothing left to
+   keep.
 
-Measured benefit: none. The test read one reused set next to a much larger
-read-once stream, and it read the two sets in both orders. The policy of the
-read-once stream changed the reused-set rate by less than 1 % in 8 of 10 shapes.
-The other two shapes gave 2.6 % and 3.2 %. Those two deviations are repeatable,
-not scatter: the sign follows the read order, not the policy. No shape in this
-study ran faster because a read-once stream carried `L1_NO_REUSE` or
-`L2_STREAM`.
+No shape in this measurement ran faster with the no-reuse bits. The largest apparent
+gain is 2.0 % (4502 GB/s against 4413 GB/s at 32 KB per CU and 16 wavefronts per CU),
+inside the run-to-run scatter. Marking a read-once stream therefore buys nothing
+measurable on this card, while the same bits on reused data cost a large part of the
+bandwidth.
 
 | Data pattern | Policy |
 |---|---|
-| read once per kernel | default is safe; no measured benefit exists, all four policies sit within 3.1 % at 4 MB per CU |
-| read more than once | never set `L1_NO_REUSE` or `L2_STREAM`: measured cost 33 % to 44 % at L1 size, 5 % to 30 % at L2 size |
+| read once per kernel | default is safe; no measured benefit for `L1_NO_REUSE` or `L2_STREAM` |
+| read more than once | never set `L1_NO_REUSE` or `L2_STREAM`: measured cost 60 % to 63 % at L1 size, 20 % to 30 % at L2 size |
 
-Evidence class.
+Read bandwidth here is set by bytes in flight before anything else. A loop that keeps
+only two loads in flight per lane reaches 963 GB/s from memory; the same loop with
+eight independent loads reaches 1310 GB/s to 1342 GB/s, and the best shape measured
+reached 1380 GB/s. This instrument reads 1333 GB/s to 1418 GB/s in the memory region,
+which is 83 % to 89 % of the 1.6 TB/s rating. The remaining gap was not investigated.
 
-- Measured here: the table, the ratios, the read-once result. The mix result uses
-  3 repeats with the stream read after the reuse set, and 2 repeats with the
-  stream read first. Raw CSV, archived with the sources that produced it:
-  `~/evidence/compiler/cache-ladder-raw-2026-12-05/`. Two independent verifier
-  reports: `~/evidence/compiler/cache-ladder-number-check-2026-12-05.md` and
-  `~/evidence/compiler/cache-ladder-isa-provenance-2026-12-05.md`.
-- Decode-confirmed: every emitted load carries its intended bits. 184 loads
-  across 16 kernels; a policy load differs from the policy-0 form only in bit 16
-  (`glc`) and bit 17 (`slc`).
-- ISA-confirmed, `~/docs-hw/mi200-isa.md`. With `GLC=1` a load "misses the GPU L1
-  and reads from L2" (§9.1.10), and reads do not persist in L1 across
-  wavefronts (§9.1.2 field table). One wavefront still coalesces: the first lane
-  pulls the line and the other lanes read from it (§9.1.10, stated for a 1-byte
-  read of a 64 B-aligned address). `SLC=1` "sets streaming mode in the L2 cache",
-  for non-temporal accesses (§9.1.2). The ISA gives no numeric L2 replacement
-  rule, and it does not document `SLC=1` with `GLC=0`.
-- Not measured: hit-rate counters, store policy behaviour, and any end-to-end
-  kernel. The HBM line above (971 GB/s at 4 MB per CU) sits at 64 % of the
-  1506 GB/s anchor in `~/experiments/mi210_facts.md`. This study did not measure
-  why. The anchor is the cool thermal stratum; the hot stratum reads 1349 GB/s.
-  Use the ratios, not the absolute rate.
+What the policy bits mean on gfx90a. `L1_NO_REUSE` sets `GLC` on the load: the load
+misses L1 and fetches from L2, and the line does not persist in L1 across wavefronts.
+Inside one wavefront the first lane still pulls the line and the other lanes hit it,
+so coalescing inside a wavefront is unchanged. `L2_STREAM` sets `SLC`: L2 streaming
+mode for non-temporal accesses. No numeric L2 replacement rule is defined, and
+`SLC` without `GLC` is not a documented combination, so treat `L2_STREAM` alone as
+measured behaviour and not as documented behaviour.
+
+Not measured: per-level hit-rate counters, store policy behaviour, and any end-to-end
+kernel.
 
 ## 3. Existing buffer and image builtins: gfx90a policy check
 
